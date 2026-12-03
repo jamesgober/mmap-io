@@ -437,11 +437,22 @@ impl AnonymousMmap {
     /// Same constraints as [`as_ptr`](Self::as_ptr), plus: the caller
     /// is responsible for ensuring no aliasing mutable references
     /// exist for any byte they write to via this pointer.
+    ///
+    /// Since 1.2.1 this takes a recursive read lock to read the address,
+    /// as `MemoryMappedFile::as_mut_ptr` does, instead of the write lock:
+    /// a thread that holds a view of the mapping no longer blocks on
+    /// itself when it asks for the pointer.
     #[must_use]
     pub unsafe fn as_mut_ptr(&self) -> *mut u8 {
-        // SAFETY: see function docs. Lock guard is released on return.
-        let mut guard = self.map.write();
-        guard.as_mut_ptr()
+        // The function's contract is documented above; this body only
+        // reads the base address. A recursive read guard is enough for
+        // that and does not wait for this thread's own views. The pointer
+        // comes from the raw mapping's base pointer (its `NonNull`), not
+        // from a `&[u8]`, so writing through it is allowed; the mapping
+        // is never moved (anonymous mappings do not resize), so the
+        // address stays valid after the guard is released.
+        let guard = self.map.read_recursive();
+        RawMmapMut::as_ptr(&guard).cast_mut()
     }
 }
 
