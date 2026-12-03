@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+
+- **Read-only accessors are inlined.** `as_slice`, `as_slice_bytes` and `read_into` are now `#[inline]`, with the read-only case resolved in the caller and the locked (read-write, writable copy-on-write) case kept out of line. Before, every call crossed the crate boundary and returned its `Result` through memory, which cost more than the bounds check and pointer the read itself needs. Measured on Windows 11 (AMD Zen 5, rustc 1.95.0, cargo release defaults, 256 MiB file, medians of 9 interleaved rounds), reading a `u64` at a random offset of a read-only mapping:
+
+  | accessor | 1.2.0 | now | memmap2 0.9.12 `&m[a..b]` | unchecked raw pointer |
+  |----------|------:|----:|--------------------------:|----------------------:|
+  | `as_slice_bytes`, offsets in a 32 KiB window | 1.10 ns | 0.24 ns | 0.25 ns | 0.21 ns |
+  | `as_slice`, same | 1.42 ns | 0.36 ns | | |
+  | `read_into`, same | 3.66 ns | 0.44 ns | | |
+  | `as_slice_bytes`, offsets over the whole file | 11.1 ns | 5.2 ns | 4.6 ns | 2.9 ns |
+  | `as_slice`, same | 15.9 ns | 4.6 ns | | |
+  | `read_into`, same | 19.4 ns | 7.2 ns | | |
+
+  So the read-only path now matches memmap2 within noise, while staying a safe call. Copies of 4 KiB and sequential scans were already at parity and are unchanged, as are the read-write paths, where the lock dominates. No behaviour or signature change.
+
 ## [1.2.0] - 2026-11-12
 
 Minor release: soundness and reliability fixes from an independent review of 1.1.1. Safe code could change or truncate the bytes behind a live `&[u8]` through a second mapping of the same file, including through the crate's own `write_mmap` and `create_mmap` (undefined behaviour, and `SIGBUS` on Linux for a truncation); writes into a sparse mapping on a full disk crashed with `SIGBUS`. Both are closed for everything the crate controls. No public item was removed or renamed and no signature changed; the behaviour changes are listed under **Changed**, and code that mapped one file twice in one process now gets an error where it used to get undefined behaviour. Upgrading is recommended for every user.
