@@ -460,6 +460,20 @@ could conflict (category 1).
   opened, and holes punched by other programs.
 - **Raw pointers** from `as_ptr` / `as_mut_ptr` follow the caller's
   contract above; the crate cannot check it.
+- **`fork` (Unix).** The child inherits every mapping, and shared
+  mappings stay shared: from then on parent and child are two processes
+  writing the same pages, the first item in this list. The child also
+  inherits the registry's table, which stays consistent with the child's
+  mappings, but the table sits behind a `std::sync::Mutex`. If another
+  thread held it at the moment of `fork`, the child's copy stays locked
+  and the child's next open or last drop of a mapping blocks forever.
+  An `EveryMillis` worker thread does not exist in the child either, so
+  dropping such a mapping there tries to stop a thread that is not
+  running. This is POSIX's rule for `fork` in a multi-threaded process
+  (until `exec`, the child may only call async-signal-safe functions),
+  not something a library can repair. Fork before creating mappings, or
+  have the child `exec` (as `std::process::Command` does) without
+  touching them.
 
 ## Audit history
 
