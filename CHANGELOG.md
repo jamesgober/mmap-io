@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **What a failed flush means.** `flush`, `flush_range`, `docs/API.md` and `FlushPolicy::EveryMillis` now say that `FlushFailed` means possible data loss for everything written since the last successful flush and is not safe to retry: on Linux a failed write-back is reported once per open file and the pages are usually marked clean, so a second flush returns `Ok` without writing them. Also documented: errors from `EveryMillis` background flushes are not reported to the caller, which on Linux can hide a failed write-back from a later explicit `flush()`; and a device error while reading a mapped page is `SIGBUS` / `EXCEPTION_IN_PAGE_ERROR`, never an `Err`. `docs/API.md` also stops describing the Linux `flush()` as `msync`: since 1.2 it is `fdatasync` on the file.
 
+### Fixed
+
+- **`AnonymousMmap::as_mut_ptr` blocked forever on a thread that held a view.** It took the mapping's write lock only to read the base address, so a thread holding a `MappedSlice`, a `MappedSliceMut` or an atomic view of the mapping waited for itself. It now takes a recursive read lock, as `MemoryMappedFile::as_mut_ptr` always did. `tests/anonymous_raw_pointers.rs`.
+
 ## [1.2.0] - 2026-11-12
 
 Minor release: soundness and reliability fixes from an independent review of 1.1.1. Safe code could change or truncate the bytes behind a live `&[u8]` through a second mapping of the same file, including through the crate's own `write_mmap` and `create_mmap` (undefined behaviour, and `SIGBUS` on Linux for a truncation); writes into a sparse mapping on a full disk crashed with `SIGBUS`. Both are closed for everything the crate controls. No public item was removed or renamed and no signature changed; the behaviour changes are listed under **Changed**, and code that mapped one file twice in one process now gets an error where it used to get undefined behaviour. Upgrading is recommended for every user.
