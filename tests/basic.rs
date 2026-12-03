@@ -1,5 +1,9 @@
 //! Basic integration tests for mmap-io.
 
+// These tests still cover the items deprecated in 1.3.0 (aliases and
+// file helpers that 2.0 removes); they stay until those items are gone.
+#![allow(deprecated)]
+
 use mmap_io::{
     copy_mmap, create_mmap, delete_mmap, flush, load_mmap, update_region, MemoryMappedFile,
     MmapMode,

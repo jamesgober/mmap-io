@@ -10,6 +10,10 @@
 //! on disk (visible through a fresh file handle). Sub-threshold writes
 //! between flush triggers are allowed to be non-durable.
 
+// These tests still cover the items deprecated in 1.3.0 (aliases and
+// file helpers that 2.0 removes); they stay until those items are gone.
+#![allow(deprecated)]
+
 use mmap_io::{flush::FlushPolicy, MemoryMappedFile, MmapMode};
 use proptest::prelude::*;
 use std::io::{Read, Seek, SeekFrom};

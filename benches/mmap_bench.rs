@@ -342,7 +342,9 @@ fn bench_sequential_write_policies(b: &mut Criterion) {
     group.throughput(Throughput::Bytes(file_size as u64));
 
     let policies: &[(&str, FlushPolicy)] = &[
-        ("manual", FlushPolicy::Manual),
+        // `Manual` is a deprecated alias of `Never`; the bench id stays
+        // "manual" so results compare across releases.
+        ("manual", FlushPolicy::Never),
         ("every_bytes_64k", FlushPolicy::EveryBytes(64 * 1024)),
         ("every_millis_10", FlushPolicy::EveryMillis(10)),
     ];
