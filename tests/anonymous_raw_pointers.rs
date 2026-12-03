@@ -29,7 +29,10 @@ fn as_mut_ptr_does_not_wait_for_this_threads_view() {
     let same = rx
         .recv_timeout(Duration::from_secs(10))
         .expect("as_mut_ptr blocked on the view held by its own thread");
-    assert!(same, "as_mut_ptr returned another address than the mapping base");
+    assert!(
+        same,
+        "as_mut_ptr returned another address than the mapping base"
+    );
 }
 
 #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
