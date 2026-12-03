@@ -624,8 +624,27 @@ impl RawMmapOptions {
     ///
     /// Same contract as [`RawMmapOptions::map`].
     unsafe fn map_impl(&self, file: &File, access: Access) -> io::Result<Mapping> {
-        let gran = os::offset_granularity()?;
         let file_len = file.metadata()?.len();
+        // SAFETY: forwarded caller contract; `file_len` was just read.
+        unsafe { self.map_impl_len(file, access, file_len) }
+    }
+
+    /// [`map_impl`](Self::map_impl) with the file length supplied by
+    /// the caller instead of read from the OS.
+    ///
+    /// # Safety
+    ///
+    /// Same contract as [`RawMmapOptions::map`], and `file_len` must be
+    /// no larger than the file's current length: the window is checked
+    /// against it, and a window past the real end of the file faults
+    /// (`SIGBUS`) when touched.
+    unsafe fn map_impl_len(
+        &self,
+        file: &File,
+        access: Access,
+        file_len: u64,
+    ) -> io::Result<Mapping> {
+        let gran = os::offset_granularity()?;
         let len = range::resolve_len(file_len, self.offset, self.len, range::MAX_LEN)?;
         let layout = range::layout(self.offset, len, gran, range::MAX_LEN)?;
         let kind = match access {
@@ -779,6 +798,56 @@ impl RawMmapOptions {
     pub unsafe fn map_copy(&self, file: &File) -> io::Result<RawMmapMut> {
         // SAFETY: forwarded caller contract.
         unsafe { self.map_impl(file, Access::Copy) }.map(|map| RawMmapMut { map })
+    }
+
+    /// [`map`](Self::map) for a caller that already knows the file's
+    /// length (the managed layer reads it with the file's identity, in
+    /// one `fstat`), so the OS is not asked again.
+    ///
+    /// # Safety
+    ///
+    /// Same contract as [`map`](Self::map), and `file_len` must be no
+    /// larger than the file's current length.
+    pub(crate) unsafe fn map_with_file_len(
+        &self,
+        file: &File,
+        file_len: u64,
+    ) -> io::Result<RawMmap> {
+        // SAFETY: forwarded caller contract.
+        unsafe { self.map_impl_len(file, Access::Read, file_len) }.map(|map| RawMmap { map })
+    }
+
+    /// [`map_mut`](Self::map_mut) with a known file length; see
+    /// [`map_with_file_len`](Self::map_with_file_len).
+    ///
+    /// # Safety
+    ///
+    /// Same contract as [`map_mut`](Self::map_mut), and `file_len` must
+    /// be no larger than the file's current length.
+    pub(crate) unsafe fn map_mut_with_file_len(
+        &self,
+        file: &File,
+        file_len: u64,
+    ) -> io::Result<RawMmapMut> {
+        // SAFETY: forwarded caller contract.
+        unsafe { self.map_impl_len(file, Access::Write, file_len) }.map(|map| RawMmapMut { map })
+    }
+
+    /// [`map_copy`](Self::map_copy) with a known file length; see
+    /// [`map_with_file_len`](Self::map_with_file_len).
+    ///
+    /// # Safety
+    ///
+    /// Same contract as [`map_copy`](Self::map_copy), and `file_len`
+    /// must be no larger than the file's current length.
+    #[cfg(feature = "cow")]
+    pub(crate) unsafe fn map_copy_with_file_len(
+        &self,
+        file: &File,
+        file_len: u64,
+    ) -> io::Result<RawMmapMut> {
+        // SAFETY: forwarded caller contract.
+        unsafe { self.map_impl_len(file, Access::Copy, file_len) }.map(|map| RawMmapMut { map })
     }
 
     /// Create a private, zero-filled anonymous mapping of the configured

@@ -97,7 +97,7 @@ impl Conflict {
     }
 }
 
-/// Result of [`Claim::acquire`].
+/// Result of [`Claim::acquire_with_len`].
 pub(crate) enum Acquired {
     Claimed(Claim),
     Refused(Conflict),
@@ -117,17 +117,30 @@ impl Claim {
     /// Register a mapping of `file` with `access`. With `checked`, refuse
     /// it if it conflicts with a mapping that already exists.
     ///
+    /// Also returns the file's length, read together with its identity.
+    /// On Unix both come from one `fstat`, so a caller that needs the
+    /// length does not ask the OS a second time.
+    ///
     /// # Errors
     ///
-    /// The OS error if the file's identity cannot be read.
-    pub(crate) fn acquire(file: &File, access: Access, checked: bool) -> io::Result<Acquired> {
-        let id = file_id(file)?;
+    /// The OS error if the file's identity or length cannot be read.
+    pub(crate) fn acquire_with_len(
+        file: &File,
+        access: Access,
+        checked: bool,
+    ) -> io::Result<(Acquired, u64)> {
+        let (id, len) = file_id_and_len(file)?;
+        Ok((Self::register(id, access, checked), len))
+    }
+
+    /// Register `id` (see [`acquire_with_len`](Self::acquire_with_len)).
+    fn register(id: Option<FileId>, access: Access, checked: bool) -> Acquired {
         let Some(key) = id else {
-            return Ok(Acquired::Claimed(Claim {
+            return Acquired::Claimed(Claim {
                 id,
                 access,
                 checked,
-            }));
+            });
         };
         let mut table = table();
         let counts = table.entry(key).or_default();
@@ -141,18 +154,18 @@ impl Claim {
                 if counts.total() == 0 {
                     table.remove(&key);
                 }
-                return Ok(Acquired::Refused(conflict));
+                return Acquired::Refused(conflict);
             }
         }
         match access {
             Access::Read => counts.readers += 1,
             Access::Write => counts.writers += 1,
         }
-        Ok(Acquired::Claimed(Claim {
+        Acquired::Claimed(Claim {
             id,
             access,
             checked,
-        }))
+        })
     }
 
     /// Whether the claim was checked for conflicts when it was taken.
@@ -188,15 +201,30 @@ impl Drop for Claim {
     }
 }
 
-/// Device and inode of `file`.
+/// Device, inode and length of `file`, from one `fstat`.
 #[cfg(unix)]
-fn file_id(file: &File) -> io::Result<Option<FileId>> {
+fn file_id_and_len(file: &File) -> io::Result<(Option<FileId>, u64)> {
     use std::os::unix::fs::MetadataExt;
     let meta = file.metadata()?;
-    Ok(Some(FileId {
+    let id = FileId {
         volume: meta.dev(),
         file: u128::from(meta.ino()),
-    }))
+    };
+    Ok((Some(id), meta.len()))
+}
+
+/// Identity and length of `file`. Windows has no single call that gives
+/// the 128-bit file id and the size, so this is two calls there.
+#[cfg(windows)]
+fn file_id_and_len(file: &File) -> io::Result<(Option<FileId>, u64)> {
+    let id = file_id(file)?;
+    Ok((id, file.metadata()?.len()))
+}
+
+/// No file identity on this target; the length is still read.
+#[cfg(not(any(unix, windows)))]
+fn file_id_and_len(file: &File) -> io::Result<(Option<FileId>, u64)> {
+    Ok((None, file.metadata()?.len()))
 }
 
 /// Volume serial number and file id of `file`.
@@ -290,20 +318,14 @@ fn file_id(file: &File) -> io::Result<Option<FileId>> {
     }))
 }
 
-/// No file identity on this target; nothing can be mapped here anyway.
-#[cfg(not(any(unix, windows)))]
-fn file_id(_file: &File) -> io::Result<Option<FileId>> {
-    Ok(None)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn claim(file: &File, access: Access, checked: bool) -> Option<Claim> {
-        match Claim::acquire(file, access, checked).expect("file id") {
-            Acquired::Claimed(c) => Some(c),
-            Acquired::Refused(_) => None,
+        match Claim::acquire_with_len(file, access, checked).expect("file id") {
+            (Acquired::Claimed(c), _) => Some(c),
+            (Acquired::Refused(_), _) => None,
         }
     }
 
@@ -328,6 +350,16 @@ mod tests {
         assert!(!w.has_others());
         drop(w);
         assert!(claim(&file, Access::Write, true).is_some());
+    }
+
+    #[cfg_attr(miri, ignore = "file metadata syscalls are not supported by Miri")]
+    #[test]
+    fn the_length_is_returned_with_the_claim() {
+        let file = tempfile::tempfile().expect("tempfile");
+        file.set_len(12_345).expect("set_len");
+        let (acquired, len) = Claim::acquire_with_len(&file, Access::Read, true).expect("file id");
+        assert!(matches!(acquired, Acquired::Claimed(_)));
+        assert_eq!(len, 12_345);
     }
 
     #[cfg_attr(miri, ignore = "file metadata syscalls are not supported by Miri")]

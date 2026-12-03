@@ -159,10 +159,13 @@ impl Inner {
 /// Register a mapping of `file` in the process-wide registry. With
 /// `checked`, refuse it (`InvalidMode`) if it conflicts with a mapping
 /// of the same file that already exists in this process.
-fn claim_file(file: &File, access: Access, checked: bool) -> Result<Claim> {
-    match Claim::acquire(file, access, checked)? {
-        Acquired::Claimed(claim) => Ok(claim),
-        Acquired::Refused(conflict) => Err(MmapIoError::InvalidMode(conflict.message())),
+///
+/// Also returns the file's length, read together with its identity (one
+/// `fstat` on Unix), so the mapping code does not ask the OS again.
+fn claim_file(file: &File, access: Access, checked: bool) -> Result<(Claim, u64)> {
+    match Claim::acquire_with_len(file, access, checked)? {
+        (Acquired::Claimed(claim), len) => Ok((claim, len)),
+        (Acquired::Refused(conflict), _) => Err(MmapIoError::InvalidMode(conflict.message())),
     }
 }
 
@@ -220,7 +223,7 @@ impl NewFile {
             Err(e) => return Err(e.into()),
         };
         let claim = match claim_file(&file, Access::Write, checked) {
-            Ok(claim) => claim,
+            Ok((claim, _)) => claim,
             Err(e) => {
                 if created {
                     drop(file);
@@ -301,9 +304,8 @@ fn flush_rw_inner(inner: &Inner, lock: &RwLock<RawMmapMut>) -> Result<()> {
     Ok(())
 }
 
-/// Map `file` (opened for reading) read-only.
-fn map_ro_inner(path: PathBuf, file: File, claim: Claim) -> Result<Inner> {
-    let len = file.metadata()?.len();
+/// Map `file` (opened for reading, `len` bytes long) read-only.
+fn map_ro_inner(path: PathBuf, file: File, len: u64, claim: Claim) -> Result<Inner> {
     // SAFETY: `RawMmap::map` requires that nobody modifies or truncates
     // the file while the mapping lives. Within this process the
     // caller's registry claim (`Access::Read`) rules out every
@@ -313,9 +315,13 @@ fn map_ro_inner(path: PathBuf, file: File, claim: Claim) -> Result<Inner> {
     // (`allow_aliasing`) moves that duty to the caller, who promised it
     // in an `unsafe` call. Other processes and `std::fs` writes are not
     // excluded; the caller must rule them out (documented on the type and
-    // in `docs/SAFETY.md`). The mapping is never written through.
-    // Contract: `crate::raw::RawMmap::map` (see `docs/SAFETY.md`, raw mapping layer).
-    let mmap = unsafe { RawMmap::map(&file)? };
+    // in `docs/SAFETY.md`). The mapping is never written through. `len`
+    // was read with the claim; nothing this crate controls can have
+    // shortened the file since, and outside truncation is excluded by the
+    // same contract, so it is no larger than the file's current length,
+    // as `map_with_file_len` requires.
+    // Contract: `crate::raw::RawMmapOptions::map` (see `docs/SAFETY.md`, raw mapping layer).
+    let mmap = unsafe { RawMmapOptions::new().map_with_file_len(&file, len)? };
     Ok(Inner::new(
         path,
         file,
@@ -326,9 +332,9 @@ fn map_ro_inner(path: PathBuf, file: File, claim: Claim) -> Result<Inner> {
     ))
 }
 
-/// Map an existing, non-empty `file` (opened read-write) read-write.
-fn map_rw_inner(path: PathBuf, file: File, claim: Claim) -> Result<Inner> {
-    let len = file.metadata()?.len();
+/// Map an existing, non-empty `file` (opened read-write, `len` bytes
+/// long) read-write.
+fn map_rw_inner(path: PathBuf, file: File, len: u64, claim: Claim) -> Result<Inner> {
     if len == 0 {
         return Err(invalid_input(ERR_ZERO_LENGTH_FILE));
     }
@@ -337,7 +343,7 @@ fn map_rw_inner(path: PathBuf, file: File, claim: Claim) -> Result<Inner> {
     })?;
     // The mapping call's contract is discharged in `map_file_rw`, with
     // the caller's write claim; see `create_rw`.
-    let mmap = map_file_rw(&file, map_len, false)?;
+    let mmap = map_file_rw(&file, map_len, len, false)?;
     Ok(Inner::new(
         path,
         file,
@@ -585,7 +591,7 @@ impl MemoryMappedFile {
         // are not excluded; the caller must rule them out (documented in
         // `docs/SAFETY.md` and on the type). `create_rw` ignores huge
         // pages; use the builder for that.
-        let mmap = match map_file_rw(&new.file, map_len, false) {
+        let mmap = match map_file_rw(&new.file, map_len, size, false) {
             Ok(mmap) => mmap,
             Err(e) => return Err(new.undo(path_ref, e)),
         };
@@ -616,10 +622,11 @@ impl MemoryMappedFile {
     pub fn open_ro<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path_ref = path.as_ref();
         let file = OpenOptions::new().read(true).open(path_ref)?;
-        let claim = claim_file(&file, Access::Read, true)?;
+        let (claim, len) = claim_file(&file, Access::Read, true)?;
         Ok(Self::from_inner(map_ro_inner(
             path_ref.to_path_buf(),
             file,
+            len,
             claim,
         )?))
     }
@@ -643,10 +650,11 @@ impl MemoryMappedFile {
     pub fn open_rw<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path_ref = path.as_ref();
         let file = OpenOptions::new().read(true).write(true).open(path_ref)?;
-        let claim = claim_file(&file, Access::Write, true)?;
+        let (claim, len) = claim_file(&file, Access::Write, true)?;
         Ok(Self::from_inner(map_rw_inner(
             path_ref.to_path_buf(),
             file,
+            len,
             claim,
         )?))
     }
@@ -1512,7 +1520,7 @@ impl MemoryMappedFile {
         // disk blocks are reserved here, so a full disk fails the resize
         // instead of a later write through the mapping (SIGBUS).
         extend_file(&self.inner.file, current_size, new_size, self.inner.sparse)?;
-        match map_file_rw(&self.inner.file, new_len, self.huge_pages()) {
+        match map_file_rw(&self.inner.file, new_len, new_size, self.huge_pages()) {
             Ok(new_map) => {
                 // Old mapping is dropped (unmapped) here, after the new
                 // one exists, while no other guard can be alive.
@@ -1533,7 +1541,7 @@ impl MemoryMappedFile {
     fn shrink_locked(
         &self,
         map: &mut RawMmapMut,
-        _current_len: usize,
+        current_len: usize,
         new_size: u64,
         new_len: usize,
     ) -> Result<()> {
@@ -1541,7 +1549,13 @@ impl MemoryMappedFile {
         // the file and the old mapping untouched. Then truncate; the
         // old mapping's tail now lies past end-of-file, but nothing
         // can touch it: we hold the write lock and replace it next.
-        let new_map = map_file_rw(&self.inner.file, new_len, self.huge_pages())?;
+        // The file is still `current_len` bytes long here.
+        let new_map = map_file_rw(
+            &self.inner.file,
+            new_len,
+            current_len as u64,
+            self.huge_pages(),
+        )?;
         self.inner.file.set_len(new_size)?;
         *map = new_map;
         Ok(())
@@ -1562,10 +1576,15 @@ impl MemoryMappedFile {
         drop(std::mem::replace(map, RawMmapMut::map_anon(0)?));
         if let Err(e) = self.inner.file.set_len(new_size) {
             // File unchanged: restore the mapping at its old length.
-            *map = map_file_rw(&self.inner.file, current_len, self.huge_pages())?;
+            *map = map_file_rw(
+                &self.inner.file,
+                current_len,
+                current_len as u64,
+                self.huge_pages(),
+            )?;
             return Err(e.into());
         }
-        *map = map_file_rw(&self.inner.file, new_len, self.huge_pages())?;
+        *map = map_file_rw(&self.inner.file, new_len, new_size, self.huge_pages())?;
         Ok(())
     }
 
@@ -1748,19 +1767,21 @@ impl MemoryMappedFile {
         let path_ref = path.as_ref().to_path_buf();
         match mode {
             MmapMode::ReadOnly => {
-                let claim = claim_file(&file, Access::Read, true)?;
-                Ok(Self::from_inner(map_ro_inner(path_ref, file, claim)?))
+                let (claim, len) = claim_file(&file, Access::Read, true)?;
+                Ok(Self::from_inner(map_ro_inner(path_ref, file, len, claim)?))
             }
             MmapMode::ReadWrite => {
-                let claim = claim_file(&file, Access::Write, true)?;
-                Ok(Self::from_inner(map_rw_inner(path_ref, file, claim)?))
+                let (claim, len) = claim_file(&file, Access::Write, true)?;
+                Ok(Self::from_inner(map_rw_inner(path_ref, file, len, claim)?))
             }
             // Read-only, as in 1.0; the builder's `cow_writable` opts in
             // to private writes.
             #[cfg(feature = "cow")]
             MmapMode::CopyOnWrite => {
-                let claim = claim_file(&file, Access::Read, true)?;
-                Ok(Self::from_inner(cow_inner(path_ref, file, false, claim)?))
+                let (claim, len) = claim_file(&file, Access::Read, true)?;
+                Ok(Self::from_inner(cow_inner(
+                    path_ref, file, len, false, claim,
+                )?))
             }
             #[cfg(not(feature = "cow"))]
             MmapMode::CopyOnWrite => Err(MmapIoError::InvalidMode(
@@ -2184,10 +2205,12 @@ impl MemoryMappedFile {
     }
 }
 
-/// Map `len` bytes of `file` read-write from offset 0. With `huge`
-/// set (and the `hugepages` feature on), also issue the transparent
-/// huge page hint; see [`advise_huge_pages`].
-fn map_file_rw(file: &File, len: usize, huge: bool) -> Result<RawMmapMut> {
+/// Map `len` bytes of `file` read-write from offset 0. `file_len` is
+/// the length the caller knows the file has (it just sized the file, or
+/// read the length with the registry claim), so the OS is not asked
+/// again. With `huge` set (and the `hugepages` feature on), also issue
+/// the transparent huge page hint; see [`advise_huge_pages`].
+fn map_file_rw(file: &File, len: usize, file_len: u64, huge: bool) -> Result<RawMmapMut> {
     // SAFETY: `RawMmapOptions::map_mut` requires that, while the
     // mapping lives, nobody modifies or truncates the mapped bytes
     // except through this mapping. Every caller holds the file's
@@ -2201,10 +2224,18 @@ fn map_file_rw(file: &File, len: usize, huge: bool) -> Result<RawMmapMut> {
     // only under its write lock. Other processes, and `std::fs` writes or
     // `set_len` on the file in this process, are not excluded; the caller
     // must rule them out (documented on `MemoryMappedFile` and in
-    // `docs/SAFETY.md`). Callers pass a `len` no larger than the file's
-    // current length, so every mapped page is backed by the file.
+    // `docs/SAFETY.md`). Callers pass a `file_len` no larger than the
+    // file's current length (the size they just gave it, or the length
+    // read with their claim, which nothing this crate controls can have
+    // shortened since), as `map_mut_with_file_len` requires; the raw
+    // layer still checks `len <= file_len`, so every mapped page is
+    // backed by the file.
     // Contract: `crate::raw::RawMmapOptions::map_mut` (see `docs/SAFETY.md`, raw mapping layer).
-    let map = unsafe { RawMmapOptions::new().len(len).map_mut(file)? };
+    let map = unsafe {
+        RawMmapOptions::new()
+            .len(len)
+            .map_mut_with_file_len(file, file_len)?
+    };
     #[cfg(feature = "hugepages")]
     if huge {
         advise_huge_pages(&map);
@@ -2223,8 +2254,7 @@ fn map_file_rw(file: &File, len: usize, huge: bool) -> Result<RawMmapMut> {
 /// copies. `writable` maps it privately (`map_copy`) behind the same
 /// `RwLock` as `ReadWrite`.
 #[cfg(feature = "cow")]
-fn cow_inner(path: PathBuf, file: File, writable: bool, claim: Claim) -> Result<Inner> {
-    let len = file.metadata()?.len();
+fn cow_inner(path: PathBuf, file: File, len: u64, writable: bool, claim: Claim) -> Result<Inner> {
     if len == 0 {
         return Err(invalid_input(ERR_ZERO_LENGTH_FILE));
     }
@@ -2244,18 +2274,23 @@ fn cow_inner(path: PathBuf, file: File, writable: bool, claim: Claim) -> Result<
         // mapping go to private pages (MAP_PRIVATE / PAGE_WRITECOPY) and
         // never reach the file or any other mapping, and within the
         // process every access goes through the `RwLock` in
-        // `MapVariant::Cow`, exactly as for `Rw`. `map_len` is the file
-        // size just queried, so the window lies inside the file.
+        // `MapVariant::Cow`, exactly as for `Rw`. `len` (= `map_len`) is
+        // the file length read with the claim, no larger than the file's
+        // current length (see `map_ro_inner`), so the window lies inside
+        // the file.
         // Contract: `crate::raw::RawMmapOptions::map_copy` (see `docs/SAFETY.md`, raw mapping layer).
-        MapVariant::Cow(RwLock::new(unsafe { opts.map_copy(&file)? }))
+        MapVariant::Cow(RwLock::new(unsafe {
+            opts.map_copy_with_file_len(&file, len)?
+        }))
     } else {
         // SAFETY: same contract and justification as `map_ro_inner`. The
         // mapping is read-only and lives in `MapVariant::Ro`, which no
         // write path accepts, so no `&mut [u8]` ever points into it.
-        // `map_len` is the file size just queried, so the window lies
-        // inside the file.
+        // `len` (= `map_len`) is the file length read with the claim, no
+        // larger than the file's current length (see `map_ro_inner`), so
+        // the window lies inside the file.
         // Contract: `crate::raw::RawMmapOptions::map` (see `docs/SAFETY.md`, raw mapping layer).
-        MapVariant::Ro(unsafe { opts.map(&file)? })
+        MapVariant::Ro(unsafe { opts.map_with_file_len(&file, len)? })
     };
     // Nothing to flush: the file is never written through the mapping.
     Ok(Inner::new(
@@ -2359,10 +2394,11 @@ impl MemoryMappedFile {
     pub fn open_cow<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path_ref = path.as_ref();
         let file = OpenOptions::new().read(true).open(path_ref)?;
-        let claim = claim_file(&file, Access::Read, true)?;
+        let (claim, len) = claim_file(&file, Access::Read, true)?;
         Ok(Self::from_inner(cow_inner(
             path_ref.to_path_buf(),
             file,
+            len,
             false,
             claim,
         )?))
@@ -2427,10 +2463,11 @@ impl MemoryMappedFile {
     pub fn open_cow_writable<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path_ref = path.as_ref();
         let file = OpenOptions::new().read(true).open(path_ref)?;
-        let claim = claim_file(&file, Access::Read, true)?;
+        let (claim, len) = claim_file(&file, Access::Read, true)?;
         Ok(Self::from_inner(cow_inner(
             path_ref.to_path_buf(),
             file,
+            len,
             true,
             claim,
         )?))
@@ -3004,15 +3041,16 @@ impl MemoryMappedFileBuilder {
         let path = self.path.clone();
         // A file this call just created exclusively cannot be mapped by
         // anyone else yet, so the claim cannot conflict.
-        let result = claim_file(&file, Access::Write, self.checked()).and_then(|claim| {
-            match extend_file(&file, 0, size, self.sparse) {
-                Ok(()) => self.finish_rw(file, size, claim),
-                Err(e) => {
-                    drop(file);
-                    Err(e.into())
-                }
-            }
-        });
+        let result =
+            claim_file(&file, Access::Write, self.checked()).and_then(
+                |(claim, _)| match extend_file(&file, 0, size, self.sparse) {
+                    Ok(()) => self.finish_rw(file, size, claim),
+                    Err(e) => {
+                        drop(file);
+                        Err(e.into())
+                    }
+                },
+            );
         if result.is_err() {
             // We created the file exclusively a moment ago and it holds
             // no data: remove it rather than leave a stray file. The
@@ -3102,15 +3140,14 @@ impl MemoryMappedFileBuilder {
         match mode {
             MmapMode::ReadOnly => {
                 let file = OpenOptions::new().read(true).open(&self.path)?;
-                let claim = claim_file(&file, Access::Read, checked)?;
+                let (claim, len) = claim_file(&file, Access::Read, checked)?;
                 Ok(MemoryMappedFile::from_inner(map_ro_inner(
-                    self.path, file, claim,
+                    self.path, file, len, claim,
                 )?))
             }
             MmapMode::ReadWrite => {
                 let file = OpenOptions::new().read(true).write(true).open(&self.path)?;
-                let claim = claim_file(&file, Access::Write, checked)?;
-                let len = file.metadata()?.len();
+                let (claim, len) = claim_file(&file, Access::Write, checked)?;
                 if len == 0 {
                     return Err(invalid_input(ERR_ZERO_LENGTH_FILE));
                 }
@@ -3119,10 +3156,11 @@ impl MemoryMappedFileBuilder {
             #[cfg(feature = "cow")]
             MmapMode::CopyOnWrite => {
                 let file = OpenOptions::new().read(true).open(&self.path)?;
-                let claim = claim_file(&file, Access::Read, checked)?;
+                let (claim, len) = claim_file(&file, Access::Read, checked)?;
                 Ok(MemoryMappedFile::from_inner(cow_inner(
                     self.path,
                     file,
+                    len,
                     self.cow_writable,
                     claim,
                 )?))
@@ -3147,7 +3185,7 @@ impl MemoryMappedFileBuilder {
         // The mapping call's contract is discharged in `map_file_rw`
         // with this write claim (see `create_rw`); an unchecked claim
         // carries the caller's `allow_aliasing` promise instead.
-        let mmap = map_file_rw(&file, map_len, huge)?;
+        let mmap = map_file_rw(&file, map_len, len, huge)?;
         let base = Inner::new(
             self.path,
             file,
@@ -3216,8 +3254,7 @@ fn open_or_create_rw_file(
     for _ in 0..2 {
         match opts.open(path) {
             Ok(file) => {
-                let claim = claim_file(&file, Access::Write, checked)?;
-                let len = file.metadata()?.len();
+                let (claim, len) = claim_file(&file, Access::Write, checked)?;
                 if len > 0 {
                     return Ok((file, len, claim));
                 }
@@ -3234,11 +3271,12 @@ fn open_or_create_rw_file(
                     .open(path)
                 {
                     Ok(file) => {
-                        let claimed = claim_file(&file, Access::Write, checked).and_then(|claim| {
-                            extend_file(&file, 0, size, sparse)
-                                .map(|()| claim)
-                                .map_err(MmapIoError::from)
-                        });
+                        let claimed =
+                            claim_file(&file, Access::Write, checked).and_then(|(claim, _)| {
+                                extend_file(&file, 0, size, sparse)
+                                    .map(|()| claim)
+                                    .map_err(MmapIoError::from)
+                            });
                         return match claimed {
                             Ok(claim) => Ok((file, size, claim)),
                             Err(e) => {
