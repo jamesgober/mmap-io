@@ -16,6 +16,10 @@
 //! - Tests that pin a known bug are `#[ignore = "BUG: ..."]` and fail
 //!   when run with `--ignored`.
 
+// These tests still cover the items deprecated in 1.3.0 (aliases and
+// file helpers that 2.0 removes); they stay until those items are gone.
+#![allow(deprecated)]
+
 #[path = "../common/mod.rs"]
 mod common;
 

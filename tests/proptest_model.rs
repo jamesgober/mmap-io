@@ -12,6 +12,10 @@
 //! case count is moderate; set `PROPTEST_CASES` for a deep run, e.g.
 //! `PROPTEST_CASES=5000 cargo test --release --test proptest_model`.
 
+// These tests still cover the items deprecated in 1.3.0 (aliases and
+// file helpers that 2.0 removes); they stay until those items are gone.
+#![allow(deprecated)]
+
 use std::sync::Arc;
 
 use mmap_io::flush::FlushPolicy;

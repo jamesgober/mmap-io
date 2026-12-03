@@ -91,6 +91,10 @@ pub fn flush(mmap: &MemoryMappedFile) -> Result<()> {
 /// # Errors
 ///
 /// Returns `MmapIoError::Io` if the copy operation fails.
+#[deprecated(
+    since = "1.3.0",
+    note = "copies files, it does not map them; use `std::fs::copy` (drop any mapping of the destination first). Removed in 2.0, see docs/MIGRATION_1.x_TO_2.0.md"
+)]
 pub fn copy_mmap<P: AsRef<Path>>(src: P, dst: P) -> Result<()> {
     fs::copy(src, dst)?;
     Ok(())
@@ -102,6 +106,10 @@ pub fn copy_mmap<P: AsRef<Path>>(src: P, dst: P) -> Result<()> {
 /// # Errors
 ///
 /// Returns `MmapIoError::Io` if the delete operation fails.
+#[deprecated(
+    since = "1.3.0",
+    note = "deletes a file, it does not unmap anything; use `std::fs::remove_file`. Removed in 2.0, see docs/MIGRATION_1.x_TO_2.0.md"
+)]
 pub fn delete_mmap<P: AsRef<Path>>(path: P) -> Result<()> {
     fs::remove_file(path)?;
     Ok(())
@@ -145,6 +153,10 @@ pub mod r#async {
     /// # Errors
     ///
     /// Returns `MmapIoError::Io` if the underlying copy operation fails.
+    #[deprecated(
+        since = "1.3.0",
+        note = "copies files, it does not map them; use `std::fs::copy` on your executor's blocking pool. Removed in 2.0, see docs/MIGRATION_1.x_TO_2.0.md"
+    )]
     pub async fn copy_mmap_async<P: AsRef<Path>>(src: P, dst: P) -> Result<()> {
         let src: PathBuf = src.as_ref().to_path_buf();
         let dst: PathBuf = dst.as_ref().to_path_buf();
@@ -156,6 +168,10 @@ pub mod r#async {
     /// # Errors
     ///
     /// Returns `MmapIoError::Io` if the underlying delete operation fails.
+    #[deprecated(
+        since = "1.3.0",
+        note = "deletes a file, it does not unmap anything; use `std::fs::remove_file` on your executor's blocking pool. Removed in 2.0, see docs/MIGRATION_1.x_TO_2.0.md"
+    )]
     pub async fn delete_mmap_async<P: AsRef<Path>>(path: P) -> Result<()> {
         let path: PathBuf = path.as_ref().to_path_buf();
         blocking::unblock(move || fs::remove_file(path).map_err(MmapIoError::Io)).await

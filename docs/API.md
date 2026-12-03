@@ -384,14 +384,14 @@ Enum representing when to touch (prewarm) memory pages during mapping creation.
 pub enum TouchHint {
     Never,   // Don't touch pages during creation (default)
     Eager,   // Eagerly touch all pages during creation
-    Lazy,    // Same as Never; kept for API compatibility
+    Lazy,    // Deprecated since 1.3.0: same as Never
 }
 ```
 
 **Variants**:
 - `Never`: Don't touch pages during creation (default)
 - `Eager`: Eagerly touch all pages during creation to prewarm page tables and improve first-access latency. Useful for benchmarking scenarios where you want consistent timing without page fault overhead.
-- `Lazy`: Same as `Never`: pages are faulted in by the OS on first access. No separate lazy prefetch exists; the variant is kept for API compatibility.
+- `Lazy`: **deprecated since 1.3.0, removed in 2.0.** Same as `Never`: pages are faulted in by the OS on first access. No separate lazy prefetch exists. Use `Never`.
 
 <br>
 
@@ -558,8 +558,11 @@ flush(&mmap)?; // Ensure data is persisted
 ### copy_mmap
 
 ```rust
+#[deprecated(since = "1.3.0")]
 pub fn copy_mmap<P: AsRef<Path>>(src: P, dst: P) -> Result<()>
 ```
+
+**Deprecated since 1.3.0, removed in 2.0.** It copies files and has nothing to do with mapping. Use `std::fs::copy`, after dropping any mapping of the destination. See [MIGRATION_1.x_TO_2.0.md](./MIGRATION_1.x_TO_2.0.md).
 
 **Description**: Copies a file using the filesystem. Does not copy the mapping, only file contents.
 
@@ -584,8 +587,11 @@ copy_mmap("source.bin", "backup.bin")?;
 ### delete_mmap
 
 ```rust
+#[deprecated(since = "1.3.0")]
 pub fn delete_mmap<P: AsRef<Path>>(path: P) -> Result<()>
 ```
+
+**Deprecated since 1.3.0, removed in 2.0.** It deletes a file and unmaps nothing. Use `std::fs::remove_file`. See [MIGRATION_1.x_TO_2.0.md](./MIGRATION_1.x_TO_2.0.md).
 
 **Description**: Deletes the file at the specified path. The mapping should be dropped before calling this.
 
@@ -1480,7 +1486,7 @@ Enum:
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlushPolicy {
     Never,            // Manual control, no automatic flush
-    Manual,           // Alias of Never
+    Manual,           // Deprecated since 1.3.0: alias of Never
     Always,           // Flush after every write
     EveryBytes(usize),// Flush when N bytes written since last flush
     EveryWrites(usize), // Flush after W calls to update_region
@@ -2130,8 +2136,11 @@ let mmap = mmap_io::manager::r#async::create_mmap_async("async.bin", 4096).await
 
 ```rust
 #[cfg(feature = "async")]
+#[deprecated(since = "1.3.0")]
 pub async fn copy_mmap_async<P: AsRef<Path>>(src: P, dst: P) -> Result<()>
 ```
+
+**Deprecated since 1.3.0, removed in 2.0.** Run `std::fs::copy` on your executor's blocking pool instead.
 
 **Description**: Asynchronously copies a file.
 
@@ -2147,8 +2156,11 @@ pub async fn copy_mmap_async<P: AsRef<Path>>(src: P, dst: P) -> Result<()>
 
 ```rust
 #[cfg(feature = "async")]
+#[deprecated(since = "1.3.0")]
 pub async fn delete_mmap_async<P: AsRef<Path>>(path: P) -> Result<()>
 ```
+
+**Deprecated since 1.3.0, removed in 2.0.** Run `std::fs::remove_file` on your executor's blocking pool instead.
 
 **Description**: Asynchronously deletes a file.
 

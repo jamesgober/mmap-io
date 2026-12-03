@@ -11,6 +11,10 @@ pub enum TouchHint {
     /// Same as `Never`: pages are faulted in by the OS on first
     /// access. No separate lazy prefetch is performed; the variant is
     /// kept for API compatibility.
+    #[deprecated(
+        since = "1.3.0",
+        note = "identical to `TouchHint::Never`; use that. Removed in 2.0, see docs/MIGRATION_1.x_TO_2.0.md"
+    )]
     Lazy,
 }
 
@@ -1846,8 +1850,8 @@ impl MemoryMappedFile {
 
     /// Return the [`FlushPolicy`] this mapping was constructed with.
     ///
-    /// `FlushPolicy::Manual` (or the alias `Never`) is the default
-    /// when not set via the builder.
+    /// `FlushPolicy::Never` is the default when not set via the
+    /// builder.
     #[inline]
     #[must_use]
     pub fn flush_policy(&self) -> FlushPolicy {
@@ -1971,7 +1975,7 @@ impl MemoryMappedFile {
         if len == 0 {
             return Ok(());
         }
-        crate::utils::ensure_in_bounds(offset, len, self.current_len()?)?;
+        crate::utils::ensure_in_bounds(offset, len, self.len())?;
         let fd = self.inner.file.as_raw_fd();
         // SAFETY: `posix_fadvise64` is a documented syscall that
         // takes an fd, offset, length, and advice flag. The fd is
@@ -2011,7 +2015,7 @@ impl MemoryMappedFile {
         if len == 0 {
             return Ok(());
         }
-        crate::utils::ensure_in_bounds(offset, len, self.current_len()?)?;
+        crate::utils::ensure_in_bounds(offset, len, self.len())?;
         Ok(())
     }
 }
@@ -2505,7 +2509,10 @@ impl MemoryMappedFile {
         match self.inner.flush_policy {
             // EveryMillis flushes from its background thread, which
             // checks `pending_bytes()`.
-            FlushPolicy::Never | FlushPolicy::Manual | FlushPolicy::EveryMillis(_) => false,
+            FlushPolicy::Never | FlushPolicy::EveryMillis(_) => false,
+            // Deprecated alias of `Never`; still has to behave like it.
+            #[allow(deprecated)]
+            FlushPolicy::Manual => false,
             FlushPolicy::Always => true,
             FlushPolicy::EveryBytes(n) => n > 0 && pending >= n as u64,
             FlushPolicy::EveryWrites(w) => w > 0 && writes >= w as u64,
@@ -2513,7 +2520,9 @@ impl MemoryMappedFile {
     }
 
     /// Return the mapping length (cached). Same value as
-    /// [`len`](Self::len); kept for API compatibility.
+    /// [`len`](Self::len); kept for API compatibility. Deprecated since
+    /// 1.3.0: call `len()`, which returns the same value without a
+    /// `Result`.
     ///
     /// The value can be stale by the time the caller uses it if
     /// another thread calls [`resize`](Self::resize) concurrently.
@@ -2525,6 +2534,10 @@ impl MemoryMappedFile {
     ///
     /// Never returns an error; the `Result` is kept for API
     /// compatibility.
+    #[deprecated(
+        since = "1.3.0",
+        note = "same value as `len()`, which returns it without a `Result`. Removed in 2.0, see docs/MIGRATION_1.x_TO_2.0.md"
+    )]
     pub fn current_len(&self) -> Result<u64> {
         Ok(self.len())
     }

@@ -134,7 +134,7 @@ mmap-io = { version = "1", default-features = false, features = ["locking"] }
 
 `FlushPolicy` only decides when the crate flushes *for you*, letting you trade durability for throughput:
 
-- **`FlushPolicy::Never`** / **`FlushPolicy::Manual`** (default): no automatic flushes. Call `mmap.flush()` when you want durability.
+- **`FlushPolicy::Never`** (default): no automatic flushes. Call `mmap.flush()` when you want durability. (`FlushPolicy::Manual` is a deprecated alias of it.)
 - **`FlushPolicy::Always`**: flush after every `update_region()`; slowest but most durable.
 - **`FlushPolicy::EveryBytes(n)`**: flush after the `update_region()` call that brings the bytes written since the last flush to at least `n`.
 - **`FlushPolicy::EveryWrites(n)`**: flush after every `n` `update_region()` calls.
@@ -379,13 +379,11 @@ Runtime-agnostic async helpers (they run on the `blocking` crate's thread pool, 
 #[cfg(feature = "async")]
 #[tokio::main]
 async fn main() -> Result<(), mmap_io::MmapIoError> {
-    use mmap_io::manager::r#async::{create_mmap_async, copy_mmap_async};
+    use mmap_io::manager::r#async::create_mmap_async;
 
     let mmap = create_mmap_async("async.bin", 4096).await?;
     mmap.update_region(0, b"async data")?;
-    mmap.flush()?;
-
-    copy_mmap_async("async.bin", "copy.bin").await?;
+    mmap.flush_async().await?;
 
     Ok(())
 }
