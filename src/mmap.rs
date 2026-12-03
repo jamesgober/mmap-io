@@ -461,11 +461,28 @@ impl Drop for MemoryMappedFile {
     /// claim are released by the time this `drop` returns, so the file
     /// can be opened again (or `unmap` can succeed) right away.
     fn drop(&mut self) {
-        // AcqRel: the last handle sees every other handle's release.
-        if self.inner.handles.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let flusher = self.inner.flusher.write().take();
-            drop(flusher);
+        // Only EveryMillis mappings have a worker to stop.
+        if !matches!(self.inner.flush_policy, FlushPolicy::EveryMillis(_)) {
+            self.inner.handles.fetch_sub(1, Ordering::AcqRel);
+            return;
         }
+        // The decrement and the take are one step under the flusher
+        // lock, so `unmap` (which puts a handle back under the same
+        // lock) either sees the worker gone and restarts it, or puts its
+        // handle back first, and this drop is then not the last.
+        let flusher = {
+            let mut slot = self.inner.flusher.write();
+            // AcqRel: the last handle sees every other handle's release.
+            if self.inner.handles.fetch_sub(1, Ordering::AcqRel) == 1 {
+                #[cfg(test)]
+                race_probe::in_last_drop(Arc::as_ptr(&self.inner) as usize);
+                slot.take()
+            } else {
+                None
+            }
+        };
+        // Joined outside the lock; the worker never takes it.
+        drop(flusher);
     }
 }
 
@@ -1830,16 +1847,21 @@ impl MemoryMappedFile {
                 Ok(file)
             }
             Err(arc) => {
-                arc.handles.fetch_add(1, Ordering::AcqRel);
-                let this = Self { inner: arc };
-                // If the other handles went away meanwhile, the worker
-                // was stopped with the last of them; start it again.
-                if let FlushPolicy::EveryMillis(ms) = this.inner.flush_policy {
-                    if this.inner.flusher.read().is_none() {
-                        start_time_based_flusher(&this, ms);
+                #[cfg(test)]
+                race_probe::after_failed_unwrap(Arc::as_ptr(&arc) as usize);
+                if let FlushPolicy::EveryMillis(ms) = arc.flush_policy {
+                    // Same lock as `Drop`: if the other handles went away
+                    // meanwhile, the last of them stopped the worker
+                    // before this check; start it again.
+                    let mut slot = arc.flusher.write();
+                    arc.handles.fetch_add(1, Ordering::AcqRel);
+                    if slot.is_none() {
+                        *slot = time_based_flusher(&arc, ms);
                     }
+                } else {
+                    arc.handles.fetch_add(1, Ordering::AcqRel);
                 }
-                Err(this)
+                Err(Self { inner: arc })
             }
         }
     }
@@ -3266,8 +3288,17 @@ fn open_or_create_rw_file(
 /// Attach an `EveryMillis(ms)` background flusher to `mmap_file`.
 /// `ms == 0` disables time-based flushing.
 fn start_time_based_flusher(mmap_file: &MemoryMappedFile, ms: u64) {
-    let inner_weak = Arc::downgrade(&mmap_file.inner);
-    let flusher = crate::flush::TimeBasedFlusher::new(ms, move || {
+    let flusher = time_based_flusher(&mmap_file.inner, ms);
+    // Stored on Inner so the worker lives exactly as long as the
+    // mapping; dropping Inner stops it.
+    *mmap_file.inner.flusher.write() = flusher;
+}
+
+/// Spawn an `EveryMillis(ms)` worker for `inner` (`None` for `ms == 0`).
+/// The worker holds only a `Weak` and never takes `inner.flusher`.
+fn time_based_flusher(inner: &Arc<Inner>, ms: u64) -> Option<crate::flush::TimeBasedFlusher> {
+    let inner_weak = Arc::downgrade(inner);
+    crate::flush::TimeBasedFlusher::new(ms, move || {
         // Upgrade the weak ref. Returns None once the mapping has
         // been dropped; the callback then does nothing.
         let Some(inner) = inner_weak.upgrade() else {
@@ -3282,10 +3313,7 @@ fn start_time_based_flusher(mmap_file: &MemoryMappedFile, ms: u64) {
             MapVariant::Rw(lock) => flush_rw_inner(&inner, lock).is_ok(),
             MapVariant::Ro(_) | MapVariant::Cow(_) => false,
         }
-    });
-    // Stored on Inner so the worker lives exactly as long as the
-    // mapping; dropping Inner stops it.
-    *mmap_file.inner.flusher.write() = flusher;
+    })
 }
 
 /// Raw pointer to `guard[range]` without forming a reference to the
@@ -3826,6 +3854,114 @@ impl<const N: usize> PartialEq<[u8; N]> for MappedSlice<'_> {
 impl<const N: usize> PartialEq<&[u8; N]> for MappedSlice<'_> {
     fn eq(&self, other: &&[u8; N]) -> bool {
         self.as_slice() == other.as_slice()
+    }
+}
+
+/// Test-only pause points for interleavings that are too narrow to hit
+/// by chance. Each is keyed by the address of one mapping's `Inner`, so
+/// tests running in parallel in the same process are not affected.
+#[cfg(test)]
+pub(crate) mod race_probe {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    type Hook = Box<dyn FnOnce() + Send>;
+
+    static AFTER_FAILED_UNWRAP: Mutex<Option<(usize, Hook)>> = Mutex::new(None);
+    static IN_LAST_DROP: Mutex<Option<(usize, Duration)>> = Mutex::new(None);
+
+    /// Run `hook` once, in `unmap`, right after `Arc::try_unwrap` of the
+    /// mapping at `key` fails.
+    pub(crate) fn set_after_failed_unwrap(key: usize, hook: Hook) {
+        *AFTER_FAILED_UNWRAP.lock().expect("probe") = Some((key, hook));
+    }
+
+    /// Sleep for `pause`, once, in `Drop` of the last handle of the
+    /// mapping at `key`, after the handle count reached zero and before
+    /// the flusher is taken.
+    pub(crate) fn set_in_last_drop(key: usize, pause: Duration) {
+        *IN_LAST_DROP.lock().expect("probe") = Some((key, pause));
+    }
+
+    pub(crate) fn after_failed_unwrap(key: usize) {
+        let mut slot = AFTER_FAILED_UNWRAP.lock().expect("probe");
+        if slot.as_ref().is_some_and(|(k, _)| *k == key) {
+            let (_, hook) = slot.take().expect("checked");
+            drop(slot);
+            hook();
+        }
+    }
+
+    pub(crate) fn in_last_drop(key: usize) {
+        let mut slot = IN_LAST_DROP.lock().expect("probe");
+        if slot.as_ref().is_some_and(|(k, _)| *k == key) {
+            let (_, pause) = slot.take().expect("checked");
+            drop(slot);
+            std::thread::sleep(pause);
+        }
+    }
+}
+
+#[cfg(test)]
+mod unmap_race_tests {
+    use std::sync::atomic::Ordering;
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    use super::race_probe;
+    use super::{MemoryMappedFile, MmapMode};
+    use crate::flush::FlushPolicy;
+
+    /// `unmap` fails because a clone is alive; that clone is then dropped
+    /// as the last handle between `unmap` putting its handle back and
+    /// the clone's drop taking the flusher. The handle `unmap` returns
+    /// must still have its `EveryMillis` worker.
+    #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+    #[test]
+    fn unmap_racing_the_last_clone_drop_keeps_the_flusher() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = MemoryMappedFile::builder(dir.path().join("race.bin"))
+            .mode(MmapMode::ReadWrite)
+            .size(4096)
+            .flush_policy(FlushPolicy::EveryMillis(10_000))
+            .create()
+            .expect("create");
+        assert!(a.inner.flusher.read().is_some(), "worker starts");
+        let b = a.clone();
+        let key = Arc::as_ptr(&a.inner) as usize;
+        let weak = Arc::downgrade(&a.inner);
+
+        let (go, wait) = mpsc::channel::<()>();
+        let dropper = std::thread::spawn(move || {
+            wait.recv().expect("go");
+            drop(b);
+        });
+        // The clone's drop pauses once its decrement made it the last
+        // handle, before it takes the flusher.
+        race_probe::set_in_last_drop(key, Duration::from_millis(300));
+        // When `unmap` has failed to unwrap, start the clone's drop and
+        // wait until it has counted itself out.
+        race_probe::set_after_failed_unwrap(
+            key,
+            Box::new(move || {
+                go.send(()).expect("send");
+                while weak
+                    .upgrade()
+                    .is_some_and(|i| i.handles.load(Ordering::Acquire) != 0)
+                {
+                    std::thread::yield_now();
+                }
+            }),
+        );
+
+        let a = a.unmap().expect_err("a clone was alive when unmap ran");
+        dropper.join().expect("dropper");
+        assert_eq!(a.inner.handles.load(Ordering::Acquire), 1);
+        assert!(
+            a.inner.flusher.read().is_some(),
+            "the surviving handle lost its EveryMillis worker"
+        );
+        drop(a);
     }
 }
 
