@@ -1150,9 +1150,29 @@ impl MemoryMappedFile {
     /// - **I/O Operations**: Synchronous write-back of modified pages;
     ///   expect milliseconds, not nanoseconds (see `docs/PERFORMANCE.md`)
     ///
+    /// # When a flush fails
+    ///
+    /// Treat [`MmapIoError::FlushFailed`] as possible data loss for
+    /// everything written since the last successful flush, not as a
+    /// condition to retry. On Linux, when the device fails to write a
+    /// dirty page, the kernel records the error on the file, reports it
+    /// once to the next `fdatasync` / `msync` through each open file, and
+    /// on most file systems marks the page clean although its data never
+    /// reached the disk. A second `flush()` then usually returns `Ok`
+    /// without writing anything. Other operating systems do not document
+    /// what they guarantee after a failed flush; assume the same. To
+    /// recover, rewrite the affected data from your own copy and flush
+    /// again, or reopen the file and check what is on disk.
+    ///
+    /// A device error while *reading* a mapped page cannot be returned at
+    /// all: the kernel delivers `SIGBUS` (Unix) or an
+    /// `EXCEPTION_IN_PAGE_ERROR` (Windows) to the reading thread. Use
+    /// `std::fs` reads where a media error must become an `Err`.
+    ///
     /// # Errors
     ///
-    /// Returns `MmapIoError::FlushFailed` if flush operation fails.
+    /// Returns `MmapIoError::FlushFailed` if flush operation fails; see
+    /// "When a flush fails" above.
     pub fn flush(&self) -> Result<()> {
         match &self.inner.map {
             // Copy-on-write pages are private: there is nothing to
@@ -1221,6 +1241,10 @@ impl MemoryMappedFile {
     /// A zero-length range is accepted at any offset and does nothing.
     /// On read-only and copy-on-write mappings the range is validated
     /// and nothing else happens.
+    ///
+    /// A failed range flush means the same as a failed
+    /// [`flush`](Self::flush): possible data loss, not retryable. See
+    /// "When a flush fails" there.
     ///
     /// # Errors
     ///
