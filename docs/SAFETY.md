@@ -132,7 +132,11 @@ part as follows.
   would block. Nothing can borrow the mapping by then. `create_rw`
   (and `create_mmap`) open the file without truncating, claim it, and
   only then truncate, so a mapped file is never truncated. `write_mmap`
-  goes through `open_rw` and is refused the same way. A shrinking
+  goes through `open_rw` and is refused the same way. `copy_mmap` and
+  `copy_mmap_async` (since 1.2.1) open their destination without
+  changing it, take a checked write claim on it, and only then let
+  `std::fs::copy` overwrite it, so a mapped destination is refused
+  instead of being overwritten or truncated. A shrinking
   `resize` checks the registry under the write lock and is refused if
   another claim on the file exists (possible only through
   `allow_aliasing`). The `EveryMillis` worker holds only a `Weak` to the
