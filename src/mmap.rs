@@ -97,7 +97,8 @@ pub struct Inner {
     // Flush policy and accounting (RW only). `written_since_last_flush`
     // counts bytes written through every write path since the last
     // successful full flush; `writes_since_last_flush` counts
-    // `update_region` calls for `FlushPolicy::EveryWrites`. Both only
+    // `update_region` calls under `FlushPolicy::EveryWrites` (and stays 0
+    // under every other policy, which never reads it). Both only
     // drive the policy's automatic flushes; an explicit `flush()`
     // always flushes.
     pub(crate) flush_policy: FlushPolicy,
@@ -881,6 +882,7 @@ impl MemoryMappedFile {
     /// Returns `MmapIoError::InvalidMode` on a `ReadOnly` or read-only
     /// `CopyOnWrite` mapping.
     /// Returns `MmapIoError::OutOfBounds` if range exceeds file bounds.
+    #[inline]
     pub fn update_region(&self, offset: u64, data: &[u8]) -> Result<()> {
         if data.is_empty() {
             return Ok(());
@@ -2492,23 +2494,28 @@ impl MemoryMappedFile {
         if !self.tracks_writes() {
             return false;
         }
+        // `pending_bytes()` reports this counter under every policy.
         let pending = self
             .inner
             .written_since_last_flush
             .fetch_add(written, Ordering::AcqRel)
             .saturating_add(written);
-        let writes = self
-            .inner
-            .writes_since_last_flush
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1);
         match self.inner.flush_policy {
             // EveryMillis flushes from its background thread, which
             // checks `pending_bytes()`.
             FlushPolicy::Never | FlushPolicy::Manual | FlushPolicy::EveryMillis(_) => false,
             FlushPolicy::Always => true,
             FlushPolicy::EveryBytes(n) => n > 0 && pending >= n as u64,
-            FlushPolicy::EveryWrites(w) => w > 0 && writes >= w as u64,
+            // Only this policy reads the write count, so only it pays
+            // for the second atomic update on every write.
+            FlushPolicy::EveryWrites(w) => {
+                let writes = self
+                    .inner
+                    .writes_since_last_flush
+                    .fetch_add(1, Ordering::AcqRel)
+                    .saturating_add(1);
+                w > 0 && writes >= w as u64
+            }
         }
     }
 
