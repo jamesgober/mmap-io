@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Soundness: `copy_mmap` and `copy_mmap_async` could overwrite or truncate a mapped file.** 1.2.0 put every constructor and `write_mmap` / `create_mmap` / `load_mmap` behind the process-wide registry, but the copy helpers still called `std::fs::copy` directly. Copying onto a file that a `MemoryMappedFile` in the same process maps changed the bytes behind its live `&[u8]` (undefined behaviour), and on Unix a shorter source truncated the file under the mapping, so the next read of the tail raised `SIGBUS`. On Windows the OS already refused such a copy (it cannot truncate a file with a mapped view). The destination is now identified and checked against the registry before it is touched: a mapped destination, through any path or hard link, is refused with `MmapIoError::InvalidMode` and left as it was. A mapped source is fine. `tests/copy_mmap_registry.rs`.
+
+### Changed
+
+- **`copy_mmap(path, path)` on one file is an error** (`MmapIoError::Io`, `ErrorKind::InvalidInput`) instead of destroying it: on Unix `std::fs::copy` opens the destination with `O_TRUNC` before it reads the source, so copying a file onto itself (also through a hard link or `./`) left it empty.
+- **A failed `copy_mmap` no longer leaves a destination it created.** The destination is now created (empty, exclusively) before the copy so that it can be checked; if the copy then fails, that file is removed again. An existing destination is never removed.
+
 ## [1.2.0] - 2026-11-12
 
 Minor release: soundness and reliability fixes from an independent review of 1.1.1. Safe code could change or truncate the bytes behind a live `&[u8]` through a second mapping of the same file, including through the crate's own `write_mmap` and `create_mmap` (undefined behaviour, and `SIGBUS` on Linux for a truncation); writes into a sparse mapping on a full disk crashed with `SIGBUS`. Both are closed for everything the crate controls. No public item was removed or renamed and no signature changed; the behaviour changes are listed under **Changed**, and code that mapped one file twice in one process now gets an error where it used to get undefined behaviour. Upgrading is recommended for every user.

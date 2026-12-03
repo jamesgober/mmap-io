@@ -188,6 +188,20 @@ impl Drop for Claim {
     }
 }
 
+/// Whether `a` and `b` are the same file, whatever paths they were
+/// opened through (hard links, `./`, symlinks). `false` on targets where
+/// the identity cannot be read.
+///
+/// # Errors
+///
+/// The OS error if a file's identity cannot be read.
+pub(crate) fn same_file(a: &File, b: &File) -> io::Result<bool> {
+    Ok(match (file_id(a)?, file_id(b)?) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    })
+}
+
 /// Device and inode of `file`.
 #[cfg(unix)]
 fn file_id(file: &File) -> io::Result<Option<FileId>> {
