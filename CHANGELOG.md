@@ -52,6 +52,10 @@ These are removed in 2.0. Each keeps working, unchanged, for the rest of 1.x; th
 - **`FlushPolicy::Manual`**: use `FlushPolicy::Never`, which behaves the same and is the default.
 - **`copy_mmap`, `delete_mmap`, `copy_mmap_async`, `delete_mmap_async`**: they copy and delete files and map nothing; use `std::fs::copy` / `std::fs::remove_file` (on a blocking pool from async code). Unlike `copy_mmap`, `std::fs::copy` does not refuse a destination that this process maps, so drop such mappings first.
 
+### Fixed
+
+- **`unmap` no longer leaves an `EveryMillis` mapping without its background flusher.** When `unmap` failed because a clone was alive, and that clone was dropped as the last other handle at the same moment, the handle `unmap` handed back could keep `FlushPolicy::EveryMillis` with no worker thread, so its writes were never flushed in the background. The last-handle check in `Drop` and the handle `unmap` puts back are now ordered by one lock.
+
 ## [1.2.0] - 2026-11-12
 
 Minor release: soundness and reliability fixes from an independent review of 1.1.1. Safe code could change or truncate the bytes behind a live `&[u8]` through a second mapping of the same file, including through the crate's own `write_mmap` and `create_mmap` (undefined behaviour, and `SIGBUS` on Linux for a truncation); writes into a sparse mapping on a full disk crashed with `SIGBUS`. Both are closed for everything the crate controls. No public item was removed or renamed and no signature changed; the behaviour changes are listed under **Changed**, and code that mapped one file twice in one process now gets an error where it used to get undefined behaviour. Upgrading is recommended for every user.
