@@ -561,7 +561,9 @@ flush(&mmap)?; // Ensure data is persisted
 pub fn copy_mmap<P: AsRef<Path>>(src: P, dst: P) -> Result<()>
 ```
 
-**Description**: Copies a file using the filesystem. Does not copy the mapping, only file contents.
+**Description**: Copies a file using the filesystem (`std::fs::copy`): `dst` is created, or overwritten and truncated to the length of `src`. Does not copy the mapping, only file contents.
+
+Since 1.2.1 the destination is checked against the process-wide registry before it is touched. If a `MemoryMappedFile` in this process maps `dst` (through any path or hard link), the copy is refused and the file is left as it was: overwriting it would change the bytes behind that mapping's borrows, and a shorter `src` would truncate it under the mapping (`SIGBUS` on Unix). A mapped `src` is fine. Mappings in other processes are not seen (see [SAFETY.md](./SAFETY.md)).
 
 **Parameters**:
 - `src`: Source file path
@@ -570,7 +572,9 @@ pub fn copy_mmap<P: AsRef<Path>>(src: P, dst: P) -> Result<()>
 **Returns**: `Result<()>`
 
 **Errors**:
-- `MmapIoError::Io` if the copy operation fails
+- `MmapIoError::InvalidMode` if `dst` is mapped by a `MemoryMappedFile` in this process (since 1.2.1)
+- `MmapIoError::Io` with `ErrorKind::InvalidInput` if `src` and `dst` are the same file (since 1.2.1; on Unix `std::fs::copy` would empty it)
+- `MmapIoError::Io` if the copy operation fails; a destination this call created is removed again
 
 **Example**:
 ```rust
@@ -2133,7 +2137,7 @@ let mmap = mmap_io::manager::r#async::create_mmap_async("async.bin", 4096).await
 pub async fn copy_mmap_async<P: AsRef<Path>>(src: P, dst: P) -> Result<()>
 ```
 
-**Description**: Asynchronously copies a file.
+**Description**: Asynchronously copies a file. Same checks and errors as [`copy_mmap`](#copy_mmap): a destination mapped in this process is refused with `InvalidMode` (since 1.2.1).
 
 **Parameters**:
 - `src`: Source file path
