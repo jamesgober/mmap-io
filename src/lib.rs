@@ -103,6 +103,9 @@ pub mod watch;
 
 pub use anonymous::AnonymousMmap;
 pub use errors::MmapIoError;
+// `copy_mmap` and `delete_mmap` are deprecated (since 1.3.0); the
+// re-export keeps `mmap_io::copy_mmap` working until 2.0 removes them.
+#[allow(deprecated)]
 pub use manager::{
     copy_mmap, create_mmap, delete_mmap, flush, load_mmap, update_region, write_mmap,
 };

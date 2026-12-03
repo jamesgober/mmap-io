@@ -1,5 +1,9 @@
 //! Additional unit tests for extended coverage.
 
+// These tests still cover the items deprecated in 1.3.0 (aliases and
+// file helpers that 2.0 removes); they stay until those items are gone.
+#![allow(deprecated)]
+
 use mmap_io::{
     create_mmap, load_mmap,
     segment::{Segment, SegmentMut},
