@@ -717,11 +717,33 @@ impl MemoryMappedFile {
     /// the file's current length.
     /// Returns [`MmapIoError::InvalidMode`] if the range overlaps a
     /// live atomic view (since 1.1.0).
+    #[inline]
     pub fn as_slice(&self, offset: u64, len: u64) -> Result<MappedSlice<'_>> {
         if len == 0 {
             return Ok(MappedSlice::owned(&[]));
         }
-        let map = self.map_read();
+        match &self.inner.map {
+            // A read-only mapping is a bounds check and a pointer. Kept
+            // inline so the caller's optimizer sees exactly that.
+            MapVariant::Ro(m) => {
+                let (start, end) = slice_range(offset, len, m.len() as u64)?;
+                Ok(MappedSlice::owned(&m[start..end]))
+            }
+            MapVariant::Rw(lock) | MapVariant::Cow(lock) => self.as_slice_locked(lock, offset, len),
+        }
+    }
+
+    /// [`as_slice`](Self::as_slice) on a writable mapping: take the read
+    /// guard, validate against the mapping it protects, register the
+    /// view. Out of line: the lock dominates its cost, and keeping it
+    /// out of callers keeps the read-only path above small.
+    fn as_slice_locked<'a>(
+        &'a self,
+        lock: &'a RwLock<RawMmapMut>,
+        offset: u64,
+        len: u64,
+    ) -> Result<MappedSlice<'a>> {
+        let map = MapRead::Guarded(lock.read_recursive());
         let (start, end) = slice_range(offset, len, map.len() as u64)?;
         map.into_view(&self.inner.views, start..end)
     }
@@ -755,6 +777,7 @@ impl MemoryMappedFile {
     /// the file's current length.
     /// Returns `MmapIoError::InvalidMode` on `ReadWrite` and writable
     /// `CopyOnWrite` mappings (use `as_slice` or `read_into` there).
+    #[inline]
     pub fn as_slice_bytes(&self, offset: u64, len: u64) -> Result<&[u8]> {
         match &self.inner.map {
             MapVariant::Ro(_) if len == 0 => Ok(&[]),
@@ -2547,11 +2570,34 @@ impl MemoryMappedFile {
     /// # Errors
     ///
     /// Returns `MmapIoError::OutOfBounds` if range exceeds file bounds.
+    #[inline]
     pub fn read_into(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         if buf.is_empty() {
             return Ok(());
         }
-        let map = self.map_read();
+        match &self.inner.map {
+            // Read-only: a bounds check and a copy, inline so a small
+            // fixed-size `buf` compiles to plain loads.
+            MapVariant::Ro(m) => {
+                let (start, end) = slice_range(offset, buf.len() as u64, m.len() as u64)?;
+                buf.copy_from_slice(&m[start..end]);
+                Ok(())
+            }
+            MapVariant::Rw(lock) | MapVariant::Cow(lock) => {
+                self.read_into_locked(lock, offset, buf)
+            }
+        }
+    }
+
+    /// [`read_into`](Self::read_into) on a writable mapping; see
+    /// `as_slice_locked` for why it is out of line.
+    fn read_into_locked(
+        &self,
+        lock: &RwLock<RawMmapMut>,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        let map = MapRead::Guarded(lock.read_recursive());
         let (start, _end) = slice_range(offset, buf.len() as u64, map.len() as u64)?;
         map.copy_to(&self.inner.views, start, buf);
         Ok(())
@@ -3460,6 +3506,7 @@ impl<'a> MappedSlice<'a> {
     /// Construct a `MappedSlice` from a direct `&[u8]`. Used for read-only
     /// mappings (`ReadOnly` and default `CopyOnWrite`), which are
     /// immutable.
+    #[inline]
     pub(crate) fn owned(slice: &'a [u8]) -> Self {
         Self {
             inner: MappedSliceInner::Owned(slice),
