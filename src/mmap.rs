@@ -108,6 +108,14 @@ pub struct Inner {
     pub(crate) flush_policy: FlushPolicy,
     pub(crate) written_since_last_flush: AtomicU64,
     pub(crate) writes_since_last_flush: AtomicU64,
+    // The first durable flush that failed and has not been cleared with
+    // `clear_flush_error`. While set, every flush returns it instead of
+    // flushing: after a failed write-back Linux marks the pages clean,
+    // so a retry would return `Ok` for data that never reached the
+    // disk. `flush_failed` mirrors `is_some()` so the flush path checks
+    // one atomic, not the mutex.
+    pub(crate) flush_error: std::sync::Mutex<Option<String>>,
+    pub(crate) flush_failed: std::sync::atomic::AtomicBool,
     // Time-based flusher background thread (used only when
     // FlushPolicy::EveryMillis is selected on the builder path). Held
     // here so the worker thread's lifetime is bound to the mapping;
@@ -150,6 +158,8 @@ impl Inner {
             flush_policy: FlushPolicy::Never,
             written_since_last_flush: AtomicU64::new(0),
             writes_since_last_flush: AtomicU64::new(0),
+            flush_error: std::sync::Mutex::new(None),
+            flush_failed: std::sync::atomic::AtomicBool::new(false),
             flusher: RwLock::new(None),
             views: ViewRegistry::new(),
             #[cfg(feature = "hugepages")]
@@ -279,6 +289,9 @@ impl NewFile {
 /// the `EveryMillis` worker can flush without holding a
 /// `MemoryMappedFile` handle (see `Drop for MemoryMappedFile`).
 fn flush_rw_inner(inner: &Inner, lock: &RwLock<RawMmapMut>) -> Result<()> {
+    if let Some(e) = inner.stored_flush_error() {
+        return Err(e);
+    }
     // Take the counters before flushing: anything recorded after this
     // point (e.g. an atomic view dropped during the flush, or a write
     // that lands while the lock is released below) stays pending for
@@ -293,7 +306,7 @@ fn flush_rw_inner(inner: &Inner, lock: &RwLock<RawMmapMut>) -> Result<()> {
         inner
             .writes_since_last_flush
             .fetch_add(writes, Ordering::AcqRel);
-        return Err(MmapIoError::FlushFailed(e.to_string()));
+        return Err(inner.record_flush_error(e.to_string()));
     }
     #[cfg(target_os = "linux")]
     let result = {
@@ -314,9 +327,42 @@ fn flush_rw_inner(inner: &Inner, lock: &RwLock<RawMmapMut>) -> Result<()> {
         inner
             .writes_since_last_flush
             .fetch_add(writes, Ordering::AcqRel);
-        return Err(MmapIoError::FlushFailed(e.to_string()));
+        return Err(inner.record_flush_error(e.to_string()));
     }
     Ok(())
+}
+
+impl Inner {
+    /// The stored failure of an earlier flush, as the error every flush
+    /// returns until it is cleared.
+    fn stored_flush_error(&self) -> Option<MmapIoError> {
+        if !self.flush_failed.load(Ordering::Acquire) {
+            return None;
+        }
+        let slot = self
+            .flush_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.as_ref().map(|first| {
+            MmapIoError::FlushFailed(format!(
+                "an earlier flush failed ({first}); data written before it may not be on disk.                  Rewrite it, then call clear_flush_error()"
+            ))
+        })
+    }
+
+    /// Store the failure of a durable flush (the first one wins) and
+    /// return it as the flush's error.
+    fn record_flush_error(&self, message: String) -> MmapIoError {
+        let mut slot = self
+            .flush_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(message.clone());
+        }
+        self.flush_failed.store(true, Ordering::Release);
+        MmapIoError::FlushFailed(message)
+    }
 }
 
 /// Map `file` (opened for reading, `len` bytes long) read-only.
@@ -1222,11 +1268,18 @@ impl MemoryMappedFile {
     /// dirty page, the kernel records the error on the file, reports it
     /// once to the next `fdatasync` / `msync` through each open file, and
     /// on most file systems marks the page clean although its data never
-    /// reached the disk. A second `flush()` then usually returns `Ok`
-    /// without writing anything. Other operating systems do not document
-    /// what they guarantee after a failed flush; assume the same. To
-    /// recover, rewrite the affected data from your own copy and flush
-    /// again, or reopen the file and check what is on disk.
+    /// reached the disk, so a plain retry would return `Ok` without
+    /// writing anything. Other operating systems do not document what
+    /// they guarantee after a failed flush; assume the same.
+    ///
+    /// Since 1.3.0 the mapping therefore remembers the first failure:
+    /// every later `flush`, `flush_range` and policy flush on this
+    /// mapping (and its clones) returns `FlushFailed` without flushing,
+    /// including after a failure in the `EveryMillis` background
+    /// thread. To recover, rewrite the affected data from your own copy,
+    /// call [`clear_flush_error`](Self::clear_flush_error), and flush
+    /// again; or drop the mapping, reopen the file and check what is on
+    /// disk.
     ///
     /// A device error while *reading* a mapped page cannot be returned at
     /// all: the kernel delivers `SIGBUS` (Unix) or an
@@ -1235,8 +1288,9 @@ impl MemoryMappedFile {
     ///
     /// # Errors
     ///
-    /// Returns `MmapIoError::FlushFailed` if flush operation fails; see
-    /// "When a flush fails" above.
+    /// Returns `MmapIoError::FlushFailed` if the flush fails, or if an
+    /// earlier flush of this mapping failed and the failure has not been
+    /// cleared; see "When a flush fails" above.
     pub fn flush(&self) -> Result<()> {
         match &self.inner.map {
             // Copy-on-write pages are private: there is nothing to
@@ -1244,6 +1298,47 @@ impl MemoryMappedFile {
             MapVariant::Ro(_) | MapVariant::Cow(_) => Ok(()),
             MapVariant::Rw(lock) => self.flush_rw(lock),
         }
+    }
+
+    /// Clear the stored failure of an earlier flush and return it, or
+    /// `None` if no flush of this mapping has failed since the last
+    /// clear. Since 1.3.0.
+    ///
+    /// After a flush fails, every later flush of the mapping returns
+    /// `FlushFailed` until this is called (see "When a flush fails" on
+    /// [`flush`](Self::flush)). Call it only after you have dealt with
+    /// the possible loss, typically by rewriting everything written
+    /// since the last successful flush; the next `flush()` then writes
+    /// and reports normally. The failure is shared by all clones of the
+    /// mapping, so clearing it through one clone clears it for all.
+    ///
+    /// Read-only and copy-on-write mappings never store a failure.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use mmap_io::MemoryMappedFile;
+    /// # fn rewrite(_: &MemoryMappedFile) -> Result<(), mmap_io::MmapIoError> { Ok(()) }
+    /// let map = MemoryMappedFile::create_rw("data.bin", 4096)?;
+    /// map.update_region(0, b"record")?;
+    /// if map.flush().is_err() {
+    ///     rewrite(&map)?; // put the data back from your own copy
+    ///     if let Some(first) = map.clear_flush_error() {
+    ///         eprintln!("recovered from: {first}");
+    ///     }
+    ///     map.flush()?;
+    /// }
+    /// # Ok::<(), mmap_io::MmapIoError>(())
+    /// ```
+    #[must_use = "the returned error says what failed; dropping it hides a possible data loss"]
+    pub fn clear_flush_error(&self) -> Option<MmapIoError> {
+        let mut slot = self
+            .inner
+            .flush_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.inner.flush_failed.store(false, Ordering::Release);
+        slot.take().map(MmapIoError::FlushFailed)
     }
 
     /// Durably flush the RW mapping behind `lock` and reset the pending
@@ -1307,13 +1402,16 @@ impl MemoryMappedFile {
     /// and nothing else happens.
     ///
     /// A failed range flush means the same as a failed
-    /// [`flush`](Self::flush): possible data loss, not retryable. See
-    /// "When a flush fails" there.
+    /// [`flush`](Self::flush): possible data loss, not retryable. It is
+    /// stored like one, and every later flush of the mapping returns it
+    /// until [`clear_flush_error`](Self::clear_flush_error) is called.
+    /// See "When a flush fails" on `flush`.
     ///
     /// # Errors
     ///
     /// Returns `MmapIoError::OutOfBounds` if range exceeds file bounds.
-    /// Returns `MmapIoError::FlushFailed` if flush operation fails.
+    /// Returns `MmapIoError::FlushFailed` if the flush fails, or if an
+    /// earlier flush of this mapping failed and was not cleared.
     pub fn flush_range(&self, offset: u64, len: u64) -> Result<()> {
         if len == 0 {
             return Ok(());
@@ -1334,14 +1432,17 @@ impl MemoryMappedFile {
                     drop(guard);
                     return self.flush();
                 }
+                if let Some(e) = self.inner.stored_flush_error() {
+                    return Err(e);
+                }
                 #[cfg(test)]
                 if let Some(e) = race_probe::injected_flush_error(Arc::as_ptr(&self.inner) as usize)
                 {
-                    return Err(MmapIoError::FlushFailed(e.to_string()));
+                    return Err(self.inner.record_flush_error(e.to_string()));
                 }
                 guard
                     .flush_range(start, end - start)
-                    .map_err(|e| MmapIoError::FlushFailed(e.to_string()))
+                    .map_err(|e| self.inner.record_flush_error(e.to_string()))
             }
         }
     }
@@ -4027,32 +4128,30 @@ pub(crate) mod race_probe {
         *IN_LAST_DROP.lock().expect("probe") = Some((key, pause));
     }
 
-    static FAIL_FLUSHES: Mutex<Option<(usize, u32)>> = Mutex::new(None);
+    /// Pending injected flush failures, per mapping (tests run in
+    /// parallel, each on its own mapping).
+    static FAIL_FLUSHES: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
 
     /// Make the next `count` durable flushes of the mapping at `key`
     /// fail at the OS call, as a device write error would.
     pub(crate) fn set_fail_flushes(key: usize, count: u32) {
-        *FAIL_FLUSHES.lock().expect("probe") = Some((key, count));
+        let mut slots = FAIL_FLUSHES.lock().expect("probe");
+        slots.retain(|(k, _)| *k != key);
+        slots.push((key, count));
     }
 
     /// Injected flushes of the mapping at `key` not yet consumed.
     pub(crate) fn flush_failures_left(key: usize) -> u32 {
-        match *FAIL_FLUSHES.lock().expect("probe") {
-            Some((k, n)) if k == key => n,
-            _ => 0,
-        }
+        let slots = FAIL_FLUSHES.lock().expect("probe");
+        slots.iter().find(|(k, _)| *k == key).map_or(0, |(_, n)| *n)
     }
 
     /// `Some(error)` if this flush of the mapping at `key` must fail.
     pub(crate) fn injected_flush_error(key: usize) -> Option<std::io::Error> {
-        let mut slot = FAIL_FLUSHES.lock().expect("probe");
-        match slot.as_mut() {
-            Some((k, n)) if *k == key && *n > 0 => {
-                *n -= 1;
-                Some(std::io::Error::other("injected write-back failure"))
-            }
-            _ => None,
-        }
+        let mut slots = FAIL_FLUSHES.lock().expect("probe");
+        let slot = slots.iter_mut().find(|(k, n)| *k == key && *n > 0)?;
+        slot.1 -= 1;
+        Some(std::io::Error::other("injected write-back failure"))
     }
 
     pub(crate) fn after_failed_unwrap(key: usize) {
@@ -4334,5 +4433,50 @@ mod flush_error_tests {
             matches!(m.flush(), Err(MmapIoError::FlushFailed(_))),
             "the worker's failed flush was lost: explicit flush returned Ok"
         );
+    }
+
+    /// `clear_flush_error` hands back the first failure once, and the
+    /// next flush writes again.
+    #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+    #[test]
+    fn clearing_the_failure_lets_the_next_flush_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let m = rw_map(&dir, "clear.bin", FlushPolicy::Never);
+        assert!(m.clear_flush_error().is_none(), "nothing stored yet");
+        m.update_region(0, b"BBBB").expect("write");
+        race_probe::set_fail_flushes(key(&m), 2);
+        let Err(MmapIoError::FlushFailed(first)) = m.flush() else {
+            panic!("injected failure not reported");
+        };
+        // The stored failure is returned without calling the OS again,
+        // so the second injected failure is still pending.
+        assert!(m.flush().is_err());
+        assert_eq!(race_probe::flush_failures_left(key(&m)), 1);
+        match m.clone().clear_flush_error() {
+            Some(MmapIoError::FlushFailed(msg)) => assert_eq!(msg, first),
+            other => panic!("expected the first failure, got {other:?}"),
+        }
+        assert!(m.clear_flush_error().is_none(), "cleared for every clone");
+        // The next flush reaches the OS again: it consumes the second
+        // injected failure, and after clearing that one, succeeds.
+        assert!(m.flush().is_err());
+        assert_eq!(race_probe::flush_failures_left(key(&m)), 0);
+        let _ = m.clear_flush_error();
+        m.update_region(0, b"CCCC").expect("write");
+        m.flush().expect("flush after clearing");
+        assert_eq!(m.pending_bytes(), 0);
+        drop(dir);
+    }
+
+    /// Read-only and copy-on-write mappings never store a failure.
+    #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+    #[test]
+    fn read_only_mappings_have_no_stored_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ro.bin");
+        std::fs::write(&path, [0u8; 4096]).expect("write file");
+        let m = MemoryMappedFile::open_ro(&path).expect("open");
+        assert!(m.flush().is_ok());
+        assert!(m.clear_flush_error().is_none());
     }
 }

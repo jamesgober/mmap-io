@@ -35,16 +35,18 @@ pub enum FlushPolicy {
     EveryWrites(usize),
     /// Flush automatically every N milliseconds when there are pending writes.
     ///
-    /// The flushes run on a background thread, and **their errors are not
-    /// reported to anyone**. On Linux that can hide a failed write-back
-    /// completely: the kernel reports the error to the first flush that
-    /// asks, which may be the background one, so a later explicit
-    /// [`flush`](crate::MemoryMappedFile::flush) can return `Ok` although
-    /// the data never reached the disk (see "When a flush fails" on
-    /// `flush`). Use this policy to bound how much unflushed data can
-    /// pile up, not as a durability guarantee; where you must know the
-    /// data is on disk, write with `Never` or `Manual` and call `flush()`
-    /// yourself.
+    /// The flushes run on a background thread, which has nobody to return
+    /// an error to. Since 1.3.0 a failed background flush is stored in
+    /// the mapping instead: the next explicit
+    /// [`flush`](crate::MemoryMappedFile::flush) returns it, and the
+    /// thread stops flushing until
+    /// [`clear_flush_error`](crate::MemoryMappedFile::clear_flush_error)
+    /// is called (see "When a flush fails" on `flush`). Before 1.3.0 the
+    /// error was dropped, and on Linux a later explicit flush could
+    /// return `Ok` although the data never reached the disk. The policy
+    /// bounds how much unflushed data can pile up; it is not a
+    /// durability guarantee by itself. Where you must know the data is
+    /// on disk, call `flush()` and check its result.
     EveryMillis(u64),
 }
 

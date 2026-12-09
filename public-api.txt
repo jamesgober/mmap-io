@@ -331,6 +331,7 @@ pub fn mmap_io::mmap::MemoryMappedFile::as_slice(&self, offset: u64, len: u64) -
 pub fn mmap_io::mmap::MemoryMappedFile::as_slice_bytes(&self, offset: u64, len: u64) -> mmap_io::errors::Result<&[u8]>
 pub fn mmap_io::mmap::MemoryMappedFile::as_slice_mut(&self, offset: u64, len: u64) -> mmap_io::errors::Result<mmap_io::mmap::MappedSliceMut<'_>>
 pub fn mmap_io::mmap::MemoryMappedFile::builder<P: core::convert::AsRef<std::path::Path>>(path: P) -> mmap_io::mmap::MemoryMappedFileBuilder
+pub fn mmap_io::mmap::MemoryMappedFile::clear_flush_error(&self) -> core::option::Option<mmap_io::errors::MmapIoError>
 pub fn mmap_io::mmap::MemoryMappedFile::create_rw<P: core::convert::AsRef<std::path::Path>>(path: P, size: u64) -> mmap_io::errors::Result<Self>
 pub fn mmap_io::mmap::MemoryMappedFile::flush(&self) -> mmap_io::errors::Result<()>
 pub async fn mmap_io::mmap::MemoryMappedFile::flush_async(&self) -> mmap_io::errors::Result<()>
@@ -866,6 +867,7 @@ pub fn mmap_io::mmap::MemoryMappedFile::as_slice(&self, offset: u64, len: u64) -
 pub fn mmap_io::mmap::MemoryMappedFile::as_slice_bytes(&self, offset: u64, len: u64) -> mmap_io::errors::Result<&[u8]>
 pub fn mmap_io::mmap::MemoryMappedFile::as_slice_mut(&self, offset: u64, len: u64) -> mmap_io::errors::Result<mmap_io::mmap::MappedSliceMut<'_>>
 pub fn mmap_io::mmap::MemoryMappedFile::builder<P: core::convert::AsRef<std::path::Path>>(path: P) -> mmap_io::mmap::MemoryMappedFileBuilder
+pub fn mmap_io::mmap::MemoryMappedFile::clear_flush_error(&self) -> core::option::Option<mmap_io::errors::MmapIoError>
 pub fn mmap_io::mmap::MemoryMappedFile::create_rw<P: core::convert::AsRef<std::path::Path>>(path: P, size: u64) -> mmap_io::errors::Result<Self>
 pub fn mmap_io::mmap::MemoryMappedFile::flush(&self) -> mmap_io::errors::Result<()>
 pub async fn mmap_io::mmap::MemoryMappedFile::flush_async(&self) -> mmap_io::errors::Result<()>
