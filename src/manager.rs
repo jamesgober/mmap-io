@@ -2,7 +2,7 @@
 //!
 //! Provides convenience functions that wrap low-level mmap operations.
 
-use std::fs;
+use std::fs::{self, File};
 use std::path::Path;
 
 use crate::errors::Result;
@@ -85,15 +85,155 @@ pub fn flush(mmap: &MemoryMappedFile) -> Result<()> {
     mmap.flush()
 }
 
-/// Copy a mapped file to a new destination using the filesystem.
-/// This does not copy the mapping identity, only the underlying file contents.
+/// Copy the file at `src` to `dst` with the file system
+/// ([`std::fs::copy`]): `dst` is created, or overwritten and truncated
+/// to the length of `src`. Nothing is mapped; only file contents are
+/// copied.
+///
+/// Since 1.2.1 the destination is checked against the process-wide
+/// registry before it is touched: if a `MemoryMappedFile` in this
+/// process maps `dst` (by file identity, so through any path or hard
+/// link), the copy is refused with `InvalidMode` and the file is left
+/// as it was. Overwriting it would change the bytes behind that
+/// mapping's borrows, and a shorter `src` would truncate it under the
+/// mapping (`SIGBUS` on Unix). Copying a file onto itself is refused
+/// with `Io` (`ErrorKind::InvalidInput`); on Unix `std::fs::copy` would
+/// truncate the file before reading it. A mapped `src` is fine.
+///
+/// The check covers mappings made by this crate in this process. As
+/// everywhere, other processes are not seen; see `docs/SAFETY.md`.
 ///
 /// # Errors
 ///
-/// Returns `MmapIoError::Io` if the copy operation fails.
+/// Returns `MmapIoError::InvalidMode` if `dst` is mapped by a
+/// `MemoryMappedFile` in this process (since 1.2.1).
+/// Returns `MmapIoError::Io` if `src` and `dst` are the same file
+/// (`ErrorKind::InvalidInput`, since 1.2.1) or the copy fails.
 pub fn copy_mmap<P: AsRef<Path>>(src: P, dst: P) -> Result<()> {
-    fs::copy(src, dst)?;
-    Ok(())
+    copy_file(src.as_ref(), dst.as_ref())
+}
+
+/// Open `dst` to identify it without changing it, creating it (empty)
+/// if it does not exist. Returns the file and whether this call created
+/// it.
+///
+/// Creating a missing destination here, exclusively, closes a race: a
+/// destination that another thread created and mapped between "not
+/// found" and the copy would otherwise be truncated by the copy.
+fn open_destination(dst: &Path) -> std::io::Result<(File, bool)> {
+    use std::io::ErrorKind;
+    for _ in 0..2 {
+        match File::open(dst) {
+            Ok(file) => return Ok((file, false)),
+            // Not readable, but perhaps writable, which is all the copy
+            // needs. Opening without `truncate` leaves the content alone.
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                return Ok((fs::OpenOptions::new().write(true).open(dst)?, false));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(dst)
+                {
+                    Ok(file) => return Ok((file, true)),
+                    // Created by someone else meanwhile: identify that one.
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other(
+        "destination was concurrently created and removed",
+    ))
+}
+
+/// The body of [`copy_mmap`] and `copy_mmap_async`.
+pub(crate) fn copy_file(src: &Path, dst: &Path) -> Result<()> {
+    use crate::errors::MmapIoError;
+    use crate::registry::{same_file, Access, Acquired, Claim};
+
+    // Opened first, so a missing or unreadable source fails before a
+    // destination is created.
+    let src_file = File::open(src)?;
+    let (dst_file, created) = open_destination(dst)?;
+    // Remove a destination this call created if the copy does not
+    // happen. Never called for a file that existed before.
+    let undo = |dst_file: File| {
+        drop(dst_file);
+        if created {
+            let _ = fs::remove_file(dst);
+        }
+    };
+
+    match same_file(&src_file, &dst_file) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err(MmapIoError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "source and destination are the same file",
+            )));
+        }
+        Err(e) => {
+            undo(dst_file);
+            return Err(e.into());
+        }
+    }
+    drop(src_file);
+
+    // A checked write claim: refused while any `MemoryMappedFile` maps
+    // the destination, and while it is held no checked mapping of the
+    // destination can be created, so none appears mid-copy.
+    let claim = match Claim::acquire_with_len(&dst_file, Access::Write, true)
+        .map(|(acquired, _len)| acquired)
+    {
+        Ok(Acquired::Claimed(claim)) => claim,
+        Ok(Acquired::Refused(_)) => {
+            // An existing file (a file this call just created cannot be
+            // mapped yet); it is left untouched.
+            return Err(MmapIoError::InvalidMode(
+                "the destination file is mapped by a MemoryMappedFile in this process; \
+                 copying over it would change or truncate the bytes behind that mapping's \
+                 borrows (drop the mapping first, or write through it)",
+            ));
+        }
+        Err(e) => {
+            undo(dst_file);
+            return Err(e.into());
+        }
+    };
+
+    // Windows opens the copy destination without sharing, so our handle
+    // must be closed first. The claim then outlives the handle for the
+    // length of the copy. That is harmless: a file id is only reused
+    // after the file is deleted, and the worst outcome is one spurious
+    // refusal of a mapping of that new file. Windows also refuses, by
+    // itself, to overwrite a file that has a mapped view.
+    let held = if cfg!(windows) {
+        drop(dst_file);
+        None
+    } else {
+        Some(dst_file)
+    };
+
+    let copied = fs::copy(src, dst);
+
+    // Released while the file is still open on Unix (see `Inner::claim`
+    // in `crate::mmap` for why the order matters there).
+    drop(claim);
+    drop(held);
+
+    match copied {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if created {
+                let _ = fs::remove_file(dst);
+            }
+            Err(e.into())
+        }
+    }
 }
 
 /// Delete the file backing a mapping path. The mapping itself should be dropped by users before invoking this.
@@ -140,15 +280,19 @@ pub mod r#async {
         blocking::unblock(move || MemoryMappedFile::create_rw(&path, size)).await
     }
 
-    /// Copy a file asynchronously.
+    /// Copy a file asynchronously. Same checks as
+    /// [`copy_mmap`](crate::copy_mmap): a destination that a
+    /// `MemoryMappedFile` in this process maps is refused (since 1.2.1).
     ///
     /// # Errors
     ///
-    /// Returns `MmapIoError::Io` if the underlying copy operation fails.
+    /// Returns `MmapIoError::InvalidMode` if the destination is mapped
+    /// in this process, and `MmapIoError::Io` if the copy fails or the
+    /// source and destination are the same file.
     pub async fn copy_mmap_async<P: AsRef<Path>>(src: P, dst: P) -> Result<()> {
         let src: PathBuf = src.as_ref().to_path_buf();
         let dst: PathBuf = dst.as_ref().to_path_buf();
-        blocking::unblock(move || fs::copy(&src, &dst).map(|_| ()).map_err(MmapIoError::Io)).await
+        blocking::unblock(move || super::copy_file(&src, &dst)).await
     }
 
     /// Delete a file asynchronously.
