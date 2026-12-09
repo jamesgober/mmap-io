@@ -186,7 +186,9 @@ pub(crate) fn copy_file(src: &Path, dst: &Path) -> Result<()> {
     // A checked write claim: refused while any `MemoryMappedFile` maps
     // the destination, and while it is held no checked mapping of the
     // destination can be created, so none appears mid-copy.
-    let claim = match Claim::acquire(&dst_file, Access::Write, true) {
+    let claim = match Claim::acquire_with_len(&dst_file, Access::Write, true)
+        .map(|(acquired, _len)| acquired)
+    {
         Ok(Acquired::Claimed(claim)) => claim,
         Ok(Acquired::Refused(_)) => {
             // An existing file (a file this call just created cannot be
