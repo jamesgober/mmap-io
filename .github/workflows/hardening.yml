@@ -9,9 +9,9 @@ name: Hardening
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, next ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, next ]
   schedule:
     # Weekly, Monday 03:17 UTC: runs the soak job as well.
     - cron: '17 3 * * 1'
