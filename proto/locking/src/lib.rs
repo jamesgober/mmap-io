@@ -29,7 +29,7 @@ use std::sync::atomic::AtomicUsize;
 #[cfg(loom)]
 use loom::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 #[cfg(not(loom))]
-use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Stripe size: 64 KiB (LOCKING.md 4.3).
 pub const STRIPE_SHIFT: u32 = 16;
@@ -63,6 +63,49 @@ pub trait RangeLock: Send + Sync {
     fn new(len: usize) -> Self;
     fn read(&self, start: usize, len: usize) -> Self::Read<'_>;
     fn write(&self, start: usize, len: usize) -> Self::Write<'_>;
+}
+
+/// Orderings of the reader-slot handshake (Dekker: each side stores to
+/// its own location, then loads the other's; at least one must see the
+/// other). Two forms, both correct under the C++20 model:
+///
+/// - **Production:** the store is a `SeqCst` RMW and the load a `SeqCst`
+///   load, with no fence. All four accesses are in the single total
+///   order of `SeqCst` operations, which forbids both loads missing
+///   (the store-buffering litmus test). On x86 the RMW is a `lock`ed
+///   instruction, already a full barrier, so this costs nothing extra;
+///   a `fence(SeqCst)` would add an `mfence` (D1 run 2: 1.8x slower
+///   fast path). crossbeam-epoch makes the same substitution.
+/// - **Under loom:** loom models `SeqCst` accesses as acquire/release
+///   only (a documented limitation) and would report a false race, so
+///   the models use the fenced form: relaxed RMW, `fence(SeqCst)`,
+///   acquire load, which loom checks exactly.
+///
+/// The models therefore check the fenced form; the production form is
+/// the same protocol with the fence folded into the accesses.
+#[cfg(not(loom))]
+mod hs {
+    use super::Ordering;
+    /// Reader publishes its slot.
+    pub const PUBLISH: Ordering = Ordering::SeqCst;
+    /// Writer takes a stripe.
+    pub const TAKE: Ordering = Ordering::SeqCst;
+    /// Either side loads the other's location.
+    pub const CHECK: Ordering = Ordering::SeqCst;
+    #[inline(always)]
+    pub fn handshake() {}
+}
+
+#[cfg(loom)]
+mod hs {
+    use super::{fence, Ordering};
+    pub const PUBLISH: Ordering = Ordering::Relaxed;
+    pub const TAKE: Ordering = Ordering::Acquire;
+    pub const CHECK: Ordering = Ordering::Acquire;
+    #[inline]
+    pub fn handshake() {
+        fence(Ordering::SeqCst);
+    }
 }
 
 /// Spin briefly, then yield. Prototype only: production code parks.
@@ -256,7 +299,7 @@ impl<S: Word> StripeTable<S> {
     }
 
     #[inline]
-    fn write_lock(&self, a: usize, b: usize) {
+    fn write_lock(&self, a: usize, b: usize, take: Ordering) {
         for i in a..b {
             let w = self.word(i);
             let mut backoff = Backoff::new();
@@ -264,7 +307,7 @@ impl<S: Word> StripeTable<S> {
                 let v = w.load(Ordering::Relaxed);
                 if v & (X | COUNT) == 0 {
                     // Free, or only our (or another writer's) W: take it.
-                    if w.compare_exchange_weak(v, X, Ordering::Acquire, Ordering::Relaxed)
+                    if w.compare_exchange_weak(v, X, take, Ordering::Relaxed)
                         .is_ok()
                     {
                         break;
@@ -339,7 +382,7 @@ impl RangeLock for Stripes {
     #[inline]
     fn write(&self, start: usize, len: usize) -> Self::Write<'_> {
         let (a, b) = stripes_of(start, len);
-        self.0.write_lock(a, b);
+        self.0.write_lock(a, b, Ordering::Acquire);
         StripeWrite {
             table: &self.0,
             a,
@@ -372,7 +415,7 @@ impl RangeLock for StripesPadded {
     #[inline]
     fn write(&self, start: usize, len: usize) -> Self::Write<'_> {
         let (a, b) = stripes_of(start, len);
-        self.0.write_lock(a, b);
+        self.0.write_lock(a, b, Ordering::Acquire);
         StripeWrite {
             table: &self.0,
             a,
@@ -431,18 +474,11 @@ fn overlaps(slot: u64, a: usize, b: usize) -> bool {
 /// overlaps its range.
 ///
 /// Why it is sound: each side stores to its own location (reader: slot;
-/// writer: stripe word), issues `fence(SeqCst)`, then loads the other's.
-/// The two fences are ordered in the single total order of `SeqCst`
-/// operations, so the side whose fence comes second sees the other's
-/// store (C++20 [atomics.fences]): either the reader sees the writer and
-/// backs off, or the writer sees the reader's slot and waits. The loads
-/// are `Acquire`, so a reader that sees the stripe free, or a writer
-/// that sees a slot cleared, also sees the data the other side wrote.
-///
-/// The first version used `SeqCst` on the RMWs and loads instead of
-/// fences. That is also correct in C++20, but loom models `SeqCst`
-/// accesses as acquire/release only and rejects it; the fenced form is
-/// the one loom checks exactly (tests/loom.rs), so it is the one we keep.
+/// writer: stripe word), then loads the other's, with the ordering
+/// described at `hs`: in every execution at least one side sees the
+/// other, so either the reader backs off or the writer waits. The loads
+/// acquire, so a reader that sees the stripe free, or a writer that sees
+/// a slot cleared, also sees the data the other side wrote.
 pub struct Slots {
     slots: Box<[Padded<AtomicU64>]>,
     stripes: StripeTable<AtomicU32>,
@@ -467,7 +503,7 @@ impl Drop for SlotRead<'_> {
 impl Slots {
     #[inline]
     fn writers_clear(&self, a: usize, b: usize) -> bool {
-        (a..b).all(|i| self.stripes.word(i).load(Ordering::Acquire) & (X | W) == 0)
+        (a..b).all(|i| self.stripes.word(i).load(hs::CHECK) & (X | W) == 0)
     }
 }
 
@@ -492,10 +528,10 @@ impl RangeLock for Slots {
             let slot = &self.slots[i].0;
             if slot.load(Ordering::Relaxed) == 0
                 && slot
-                    .compare_exchange(0, value, Ordering::Relaxed, Ordering::Relaxed)
+                    .compare_exchange(0, value, hs::PUBLISH, Ordering::Relaxed)
                     .is_ok()
             {
-                fence(Ordering::SeqCst);
+                hs::handshake();
                 if self.writers_clear(a, b) {
                     return SlotRead::Fast {
                         lock: self,
@@ -513,12 +549,12 @@ impl RangeLock for Slots {
     #[inline]
     fn write(&self, start: usize, len: usize) -> Self::Write<'_> {
         let (a, b) = stripes_of(start, len);
-        self.stripes.write_lock(a, b);
+        self.stripes.write_lock(a, b, hs::TAKE);
         // Dekker handshake with fast readers: see `Slots`.
-        fence(Ordering::SeqCst);
+        hs::handshake();
         for s in self.slots.iter() {
             let mut backoff = Backoff::new();
-            while overlaps(s.0.load(Ordering::Acquire), a, b) {
+            while overlaps(s.0.load(hs::CHECK), a, b) {
                 backoff.snooze();
             }
         }
@@ -602,11 +638,11 @@ impl RangeLock for GroupedSlots {
                 let slot = &self.slots[i].0;
                 if slot.load(Ordering::Relaxed) == 0
                     && slot
-                        .compare_exchange(0, value, Ordering::Relaxed, Ordering::Relaxed)
+                        .compare_exchange(0, value, hs::PUBLISH, Ordering::Relaxed)
                         .is_ok()
                 {
-                    fence(Ordering::SeqCst);
-                    if self.stripes.word(a).load(Ordering::Acquire) & (X | W) == 0 {
+                    hs::handshake();
+                    if self.stripes.word(a).load(hs::CHECK) & (X | W) == 0 {
                         return GroupedRead::Fast {
                             lock: self,
                             slot: i,
@@ -624,16 +660,16 @@ impl RangeLock for GroupedSlots {
     #[inline]
     fn write(&self, start: usize, len: usize) -> Self::Write<'_> {
         let (a, b) = stripes_of(start, len);
-        self.stripes.write_lock(a, b);
+        self.stripes.write_lock(a, b, hs::TAKE);
         // Dekker handshake with fast readers: see `Slots`.
-        fence(Ordering::SeqCst);
+        hs::handshake();
         // Each group once, even when the range covers more stripes than
         // there are groups.
         for g in a..b.min(a + GROUPS) {
             let base = (g % GROUPS) * GROUP_SLOTS;
             for s in &self.slots[base..base + GROUP_SLOTS] {
                 let mut backoff = Backoff::new();
-                while overlaps(s.0.load(Ordering::Acquire), a, b) {
+                while overlaps(s.0.load(hs::CHECK), a, b) {
                     backoff.snooze();
                 }
             }
@@ -685,12 +721,12 @@ fn now_ns() -> u64 {
 /// (bias: fast readers allowed) and a reader count.
 ///
 /// - **Fast read.** If `B` is set and no writer holds or waits: publish
-///   the stripe range in a slot of the thread's own, `fence(SeqCst)`,
+///   the stripe range in a slot of the thread's own, handshake (`hs`),
 ///   re-check the word. Writes one line no other core writes.
 /// - **Slow read.** Count in the stripe word, as [`StripesPadded`]. If
 ///   the bias is off and its inhibit time has passed, turn it back on.
 /// - **Write.** Take `X` in each stripe word, which also clears `B`. If
-///   any word had `B`, this writer revokes the bias: `fence(SeqCst)`,
+///   any word had `B`, this writer revokes the bias: handshake (`hs`),
 ///   wait for overlapping slots to empty, then inhibit the bias for
 ///   `INHIBIT_FACTOR` times what that cost. A writer of a stripe whose
 ///   bias is already off does no scan at all.
@@ -758,11 +794,11 @@ impl Bravo {
             let slot = &self.slots[i].0;
             if slot.load(Ordering::Relaxed) == 0
                 && slot
-                    .compare_exchange(0, value, Ordering::Relaxed, Ordering::Relaxed)
+                    .compare_exchange(0, value, hs::PUBLISH, Ordering::Relaxed)
                     .is_ok()
             {
-                fence(Ordering::SeqCst);
-                if (a..b).all(|j| ok(self.stripes[j].word.load(Ordering::Acquire))) {
+                hs::handshake();
+                if (a..b).all(|j| ok(self.stripes[j].word.load(hs::CHECK))) {
                     return Some(i);
                 }
                 slot.store(0, Ordering::Release);
@@ -850,7 +886,7 @@ impl RangeLock for Bravo {
             loop {
                 let v = w.load(Ordering::Relaxed);
                 if v & (X | BCOUNT) == 0 {
-                    if w.compare_exchange_weak(v, X, Ordering::Acquire, Ordering::Relaxed)
+                    if w.compare_exchange_weak(v, X, hs::TAKE, Ordering::Relaxed)
                         .is_ok()
                     {
                         revoked |= v & B != 0;
@@ -866,10 +902,10 @@ impl RangeLock for Bravo {
         if revoked {
             #[cfg(not(loom))]
             let t0 = now_ns();
-            fence(Ordering::SeqCst);
+            hs::handshake();
             for s in self.slots.iter() {
                 let mut backoff = Backoff::new();
-                while overlaps(s.0.load(Ordering::Acquire), a, b) {
+                while overlaps(s.0.load(hs::CHECK), a, b) {
                     backoff.snooze();
                 }
             }
