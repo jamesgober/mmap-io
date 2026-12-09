@@ -116,6 +116,14 @@ pub struct Inner {
     // one atomic, not the mutex.
     pub(crate) flush_error: std::sync::Mutex<Option<String>>,
     pub(crate) flush_failed: std::sync::atomic::AtomicBool,
+    // Serializes durable flushes of this mapping, from the OS call to
+    // recording its failure. Without it a flush that starts while
+    // another one is failing can call the OS before the failure is
+    // stored and get `Ok`: on Linux the kernel reports a failed
+    // write-back to only one sync per open file. Lock order: may be
+    // taken while holding a read guard of the mapping, never while
+    // holding the write guard; its holder takes only `read_recursive`.
+    pub(crate) sync_lock: std::sync::Mutex<()>,
     // Time-based flusher background thread (used only when
     // FlushPolicy::EveryMillis is selected on the builder path). Held
     // here so the worker thread's lifetime is bound to the mapping;
@@ -160,6 +168,7 @@ impl Inner {
             writes_since_last_flush: AtomicU64::new(0),
             flush_error: std::sync::Mutex::new(None),
             flush_failed: std::sync::atomic::AtomicBool::new(false),
+            sync_lock: std::sync::Mutex::new(()),
             flusher: RwLock::new(None),
             views: ViewRegistry::new(),
             #[cfg(feature = "hugepages")]
@@ -289,6 +298,10 @@ impl NewFile {
 /// the `EveryMillis` worker can flush without holding a
 /// `MemoryMappedFile` handle (see `Drop for MemoryMappedFile`).
 fn flush_rw_inner(inner: &Inner, lock: &RwLock<RawMmapMut>) -> Result<()> {
+    let _serial = inner
+        .sync_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(e) = inner.stored_flush_error() {
         return Err(e);
     }
@@ -1433,6 +1446,11 @@ impl MemoryMappedFile {
                     drop(guard);
                     return self.flush();
                 }
+                let _serial = self
+                    .inner
+                    .sync_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(e) = self.inner.stored_flush_error() {
                     return Err(e);
                 }
