@@ -1,10 +1,13 @@
-//! `copy_mmap` copies with the file system, so before 1.2.1 it could
+//! `copy_mmap` copies with the file system, so before 1.3.0 it could
 //! overwrite or truncate a file that a `MemoryMappedFile` in this
 //! process maps: the bytes behind a live `&[u8]` changed (undefined
 //! behaviour), and on Unix a shorter source truncated the destination
 //! under the mapping (`SIGBUS` on the next read). The registry that
 //! guards every constructor now guards the copy destination too.
 
+// `copy_mmap` is deprecated as of 1.3.0; these tests stay until 2.0
+// removes it.
+#![allow(deprecated)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
