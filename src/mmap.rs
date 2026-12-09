@@ -345,7 +345,8 @@ impl Inner {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         slot.as_ref().map(|first| {
             MmapIoError::FlushFailed(format!(
-                "an earlier flush failed ({first}); data written before it may not be on disk.                  Rewrite it, then call clear_flush_error()"
+                "an earlier flush failed ({first}); data written before it may not be on disk. \
+                 Rewrite it, then call clear_flush_error()"
             ))
         })
     }
@@ -4386,10 +4387,14 @@ mod flush_error_tests {
         m.update_region(0, b"BBBB").expect("write");
         race_probe::set_fail_flushes(key(&m), 1);
         assert!(matches!(m.flush(), Err(MmapIoError::FlushFailed(_))));
-        assert!(
-            matches!(m.flush(), Err(MmapIoError::FlushFailed(_))),
-            "second flush returned Ok after a failed flush"
-        );
+        match m.flush() {
+            Err(MmapIoError::FlushFailed(msg)) => assert_eq!(
+                msg,
+                "an earlier flush failed (injected write-back failure); data written before \
+                 it may not be on disk. Rewrite it, then call clear_flush_error()"
+            ),
+            other => panic!("second flush returned {other:?} after a failed flush"),
+        }
         let clone = m.clone();
         assert!(
             matches!(clone.flush(), Err(MmapIoError::FlushFailed(_))),
