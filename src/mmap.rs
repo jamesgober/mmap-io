@@ -4147,11 +4147,36 @@ pub(crate) mod race_probe {
         slots.iter().find(|(k, _)| *k == key).map_or(0, |(_, n)| *n)
     }
 
+    static PAUSE_AFTER_FAILURE: Mutex<Option<(usize, Duration)>> = Mutex::new(None);
+
+    /// After the next injected failure of the mapping at `key` is
+    /// consumed, sleep for `pause` before the flush reports it: the
+    /// window in which the OS has reported the error but the mapping
+    /// has not stored it yet.
+    pub(crate) fn set_pause_after_failure(key: usize, pause: Duration) {
+        *PAUSE_AFTER_FAILURE.lock().expect("probe") = Some((key, pause));
+    }
+
     /// `Some(error)` if this flush of the mapping at `key` must fail.
     pub(crate) fn injected_flush_error(key: usize) -> Option<std::io::Error> {
-        let mut slots = FAIL_FLUSHES.lock().expect("probe");
-        let slot = slots.iter_mut().find(|(k, n)| *k == key && *n > 0)?;
-        slot.1 -= 1;
+        {
+            let mut slots = FAIL_FLUSHES.lock().expect("probe");
+            let slot = slots.iter_mut().find(|(k, n)| *k == key && *n > 0)?;
+            slot.1 -= 1;
+        }
+        let pause = {
+            let mut p = PAUSE_AFTER_FAILURE.lock().expect("probe");
+            match *p {
+                Some((k, d)) if k == key => {
+                    *p = None;
+                    Some(d)
+                }
+                _ => None,
+            }
+        };
+        if let Some(d) = pause {
+            std::thread::sleep(d);
+        }
         Some(std::io::Error::other("injected write-back failure"))
     }
 
@@ -4428,6 +4453,10 @@ mod flush_error_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let m = rw_map(&dir, "worker.bin", FlushPolicy::EveryMillis(5));
         race_probe::set_fail_flushes(key(&m), 1);
+        // Widen the window between the worker getting the error from the
+        // OS and storing it; an explicit flush in that window must still
+        // report the failure (seen on macOS CI before the fix).
+        race_probe::set_pause_after_failure(key(&m), Duration::from_millis(300));
         m.update_region(0, b"BBBB").expect("write");
         let deadline = Instant::now() + Duration::from_secs(10);
         while race_probe::flush_failures_left(key(&m)) > 0 {
