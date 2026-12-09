@@ -2,7 +2,8 @@ name: Hardening
 
 # Checks beyond the main test matrix in ci.yml: Miri over the pure
 # logic, a short run of every fuzz target, the test suite on 32-bit
-# targets, ThreadSanitizer over the concurrency tests, and (on a
+# targets, the full-disk regression test on a 1 MiB file system,
+# ThreadSanitizer over the concurrency tests, and (on a
 # schedule or on demand) the long-running soak tests.
 
 on:
@@ -125,6 +126,39 @@ jobs:
 
       - name: Test (all features)
         run: cargo test --target ${{ matrix.target }} --all-features
+
+  # A full file system must fail `create_rw` and a growing `resize`
+  # with ENOSPC, instead of the process dying with SIGBUS on a later
+  # write through the mapping (fixed in 1.2.0). The regression test
+  # needs a file system with only a few MiB free, so the main matrix
+  # skips it; here it gets a 1 MiB tmpfs. The job fails if the test did
+  # not run.
+  full-disk:
+    name: full disk (1 MiB tmpfs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Mount a 1 MiB tmpfs
+        run: |
+          sudo mkdir -p /mnt/mmap-io-small
+          sudo mount -t tmpfs -o "size=1m,uid=$(id -u),gid=$(id -g)" tmpfs /mnt/mmap-io-small
+          df -h /mnt/mmap-io-small
+
+      - name: A full file system is an error, not SIGBUS
+        env:
+          MMAP_IO_SMALL_FS: /mnt/mmap-io-small
+        run: |
+          cargo test --test review_2026_11 full_file_system_is_an_error_not_sigbus -- --exact --nocapture 2>&1 | tee full-disk.log
+          grep -q "test result: ok. 1 passed" full-disk.log
+          if grep -q "skipped" full-disk.log; then
+            echo "the full-disk test was skipped" >&2
+            exit 1
+          fi
 
   # ThreadSanitizer over the tests that share mappings across threads.
   # Needs nightly and a sanitized std (-Zbuild-std).
