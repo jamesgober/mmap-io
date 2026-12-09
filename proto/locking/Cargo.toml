@@ -1,0 +1,15 @@
+[package]
+name = "mmap-io-proto-locking"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Design prototype (2.0, D1): range-lock candidates for MmapMut, measured side by side. Not part of the crate."
+
+# Standalone: not a member of the mmap-io package.
+[workspace]
+
+[dependencies]
+parking_lot = "0.12"
+
+[profile.release]
+debug = 1
