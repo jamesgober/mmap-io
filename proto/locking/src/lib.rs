@@ -116,9 +116,34 @@ impl Backoff {
     fn new() -> Self {
         Self(0)
     }
+    /// Under loom: yield; after 50 waits stop exploring this execution;
+    /// after 5,000 fail loudly, naming the loop.
+    ///
+    /// Why: loom may let a spinning plain load return a stale value
+    /// forever (the C++ model promises visibility only "in a reasonable
+    /// amount of time"; cache coherence rules it out on real hardware).
+    /// Found 2026-12-09 in `bravo_two_readers_and_a_writer` at bound 2:
+    /// both readers had published and cleared their slots (counted
+    /// outside the model), yet the writer still read one as set, and the
+    /// search ran 56 minutes into loom's branch cap. `skip_branch` ends
+    /// the exploration of such an execution; the rest of it still runs,
+    /// on loom's default schedule and latest values, with every access
+    /// still checked for races. A real deadlock still spins there, and
+    /// hits the panic with the loop's location.
     #[cfg(loom)]
+    #[track_caller]
     #[inline]
     fn snooze(&mut self) {
+        self.0 += 1;
+        if self.0 == 50 {
+            loom::skip_branch();
+        }
+        if self.0 > 5_000 {
+            panic!(
+                "spin loop at {} waited 5,000 times: deadlock",
+                std::panic::Location::caller()
+            );
+        }
         loom::thread::yield_now();
     }
     #[cfg(not(loom))]
