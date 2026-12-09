@@ -285,6 +285,16 @@ fn flush_rw_inner(inner: &Inner, lock: &RwLock<RawMmapMut>) -> Result<()> {
     // the next flush.
     let bytes = inner.written_since_last_flush.swap(0, Ordering::AcqRel);
     let writes = inner.writes_since_last_flush.swap(0, Ordering::AcqRel);
+    #[cfg(test)]
+    if let Some(e) = race_probe::injected_flush_error(std::ptr::from_ref(inner) as usize) {
+        inner
+            .written_since_last_flush
+            .fetch_add(bytes, Ordering::AcqRel);
+        inner
+            .writes_since_last_flush
+            .fetch_add(writes, Ordering::AcqRel);
+        return Err(MmapIoError::FlushFailed(e.to_string()));
+    }
     #[cfg(target_os = "linux")]
     let result = {
         let _ = lock;
@@ -1323,6 +1333,11 @@ impl MemoryMappedFile {
                 if start == 0 && end == guard.len() {
                     drop(guard);
                     return self.flush();
+                }
+                #[cfg(test)]
+                if let Some(e) = race_probe::injected_flush_error(Arc::as_ptr(&self.inner) as usize)
+                {
+                    return Err(MmapIoError::FlushFailed(e.to_string()));
                 }
                 guard
                     .flush_range(start, end - start)
@@ -4012,6 +4027,34 @@ pub(crate) mod race_probe {
         *IN_LAST_DROP.lock().expect("probe") = Some((key, pause));
     }
 
+    static FAIL_FLUSHES: Mutex<Option<(usize, u32)>> = Mutex::new(None);
+
+    /// Make the next `count` durable flushes of the mapping at `key`
+    /// fail at the OS call, as a device write error would.
+    pub(crate) fn set_fail_flushes(key: usize, count: u32) {
+        *FAIL_FLUSHES.lock().expect("probe") = Some((key, count));
+    }
+
+    /// Injected flushes of the mapping at `key` not yet consumed.
+    pub(crate) fn flush_failures_left(key: usize) -> u32 {
+        match *FAIL_FLUSHES.lock().expect("probe") {
+            Some((k, n)) if k == key => n,
+            _ => 0,
+        }
+    }
+
+    /// `Some(error)` if this flush of the mapping at `key` must fail.
+    pub(crate) fn injected_flush_error(key: usize) -> Option<std::io::Error> {
+        let mut slot = FAIL_FLUSHES.lock().expect("probe");
+        match slot.as_mut() {
+            Some((k, n)) if *k == key && *n > 0 => {
+                *n -= 1;
+                Some(std::io::Error::other("injected write-back failure"))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn after_failed_unwrap(key: usize) {
         let mut slot = AFTER_FAILED_UNWRAP.lock().expect("probe");
         if slot.as_ref().is_some_and(|(k, _)| *k == key) {
@@ -4206,5 +4249,90 @@ mod smaps_tests {
         };
         m.fill(7);
         assert!(smaps_hugepage_lookup(m.as_ptr() as usize).is_some());
+    }
+}
+
+#[cfg(test)]
+mod flush_error_tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::race_probe;
+    use super::{MemoryMappedFile, MmapMode};
+    use crate::errors::MmapIoError;
+    use crate::flush::FlushPolicy;
+
+    fn rw_map(dir: &tempfile::TempDir, name: &str, policy: FlushPolicy) -> MemoryMappedFile {
+        MemoryMappedFile::builder(dir.path().join(name))
+            .mode(MmapMode::ReadWrite)
+            .size(8192)
+            .flush_policy(policy)
+            .create()
+            .expect("create")
+    }
+
+    fn key(m: &MemoryMappedFile) -> usize {
+        Arc::as_ptr(&m.inner) as usize
+    }
+
+    /// On Linux a failed write-back is reported once and the pages are
+    /// then marked clean, so the next flush returns `Ok` although the
+    /// data never reached the disk (reproduced with dm-error). A flush
+    /// after a failed flush must report the failure again.
+    #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+    #[test]
+    fn a_flush_after_a_failed_flush_reports_the_failure_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let m = rw_map(&dir, "sticky.bin", FlushPolicy::Never);
+        m.update_region(0, b"BBBB").expect("write");
+        race_probe::set_fail_flushes(key(&m), 1);
+        assert!(matches!(m.flush(), Err(MmapIoError::FlushFailed(_))));
+        assert!(
+            matches!(m.flush(), Err(MmapIoError::FlushFailed(_))),
+            "second flush returned Ok after a failed flush"
+        );
+        let clone = m.clone();
+        assert!(
+            matches!(clone.flush(), Err(MmapIoError::FlushFailed(_))),
+            "a clone of the same mapping returned Ok after a failed flush"
+        );
+    }
+
+    /// A failed partial `flush_range` is a failed flush too.
+    #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+    #[test]
+    fn a_failed_range_flush_is_reported_by_the_next_flush() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let m = rw_map(&dir, "range.bin", FlushPolicy::Never);
+        m.update_region(0, b"BBBB").expect("write");
+        race_probe::set_fail_flushes(key(&m), 1);
+        assert!(matches!(
+            m.flush_range(0, 4096),
+            Err(MmapIoError::FlushFailed(_))
+        ));
+        assert!(
+            matches!(m.flush(), Err(MmapIoError::FlushFailed(_))),
+            "flush returned Ok after a failed flush_range"
+        );
+    }
+
+    /// The `EveryMillis` worker has nobody to return an error to; its
+    /// failure must reach the next explicit flush instead of vanishing.
+    #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+    #[test]
+    fn a_background_flush_failure_is_reported_by_the_next_flush() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let m = rw_map(&dir, "worker.bin", FlushPolicy::EveryMillis(5));
+        race_probe::set_fail_flushes(key(&m), 1);
+        m.update_region(0, b"BBBB").expect("write");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while race_probe::flush_failures_left(key(&m)) > 0 {
+            assert!(Instant::now() < deadline, "the worker never flushed");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            matches!(m.flush(), Err(MmapIoError::FlushFailed(_))),
+            "the worker's failed flush was lost: explicit flush returned Ok"
+        );
     }
 }
