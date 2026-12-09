@@ -14,12 +14,22 @@
 //! | [`Stripes`] | the stripe word(s) it covers (packed, 16 per line) | LOCKING.md 4.3 |
 //! | [`StripesPadded`] | the stripe word(s), one per cache line | LOCKING.md 4.3, no false sharing |
 //! | [`Slots`] | the thread's own slot line only | REVIEW R1 (biased reader slots) |
+//! | [`GroupedSlots`] | own slot line in the stripe's group | R1, iteration 2 |
+//! | [`Bravo`] | own slot line while the stripe is read-biased | R1, iteration 3 (BRAVO per stripe) |
 //!
 //! Not production code: no recursion handling for readers while a writer
 //! waits (documented per type), no parking (bounded spin, then yield).
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+// The thread counter is bookkeeping, not part of any protocol: always std.
+use std::sync::atomic::AtomicUsize;
+
+// Under `--cfg loom` the protocol's atomics are loom's, so the model
+// checker explores every interleaving of them (tests/loom.rs).
+#[cfg(loom)]
+use loom::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+#[cfg(not(loom))]
+use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
 /// Stripe size: 64 KiB (LOCKING.md 4.3).
 pub const STRIPE_SHIFT: u32 = 16;
@@ -63,6 +73,12 @@ impl Backoff {
     fn new() -> Self {
         Self(0)
     }
+    #[cfg(loom)]
+    #[inline]
+    fn snooze(&mut self) {
+        loom::thread::yield_now();
+    }
+    #[cfg(not(loom))]
     #[inline]
     fn snooze(&mut self) {
         if self.0 < 7 {
@@ -99,8 +115,10 @@ impl RangeLock for NoLock {
 
 /// One reader-writer lock for the whole mapping, as in 1.x
 /// (`parking_lot::RwLock`, readers use `read_recursive`).
+#[cfg(not(loom))]
 pub struct Global(parking_lot::RwLock<()>);
 
+#[cfg(not(loom))]
 impl RangeLock for Global {
     type Read<'a> = parking_lot::RwLockReadGuard<'a, ()>;
     type Write<'a> = parking_lot::RwLockWriteGuard<'a, ()>;
@@ -119,8 +137,10 @@ impl RangeLock for Global {
 }
 
 /// One `std::sync::RwLock` for the whole mapping.
+#[cfg(not(loom))]
 pub struct StdGlobal(std::sync::RwLock<()>);
 
+#[cfg(not(loom))]
 impl RangeLock for StdGlobal {
     type Read<'a> = std::sync::RwLockReadGuard<'a, ()>;
     type Write<'a> = std::sync::RwLockWriteGuard<'a, ()>;
@@ -235,10 +255,8 @@ impl<S: Word> StripeTable<S> {
         }
     }
 
-    /// `success` is the ordering of the RMW that takes `X`. [`Slots`]
-    /// needs `SeqCst` there (its Dekker handshake with fast readers).
     #[inline]
-    fn write_lock(&self, a: usize, b: usize, success: Ordering) {
+    fn write_lock(&self, a: usize, b: usize) {
         for i in a..b {
             let w = self.word(i);
             let mut backoff = Backoff::new();
@@ -246,7 +264,7 @@ impl<S: Word> StripeTable<S> {
                 let v = w.load(Ordering::Relaxed);
                 if v & (X | COUNT) == 0 {
                     // Free, or only our (or another writer's) W: take it.
-                    if w.compare_exchange_weak(v, X, success, Ordering::Relaxed)
+                    if w.compare_exchange_weak(v, X, Ordering::Acquire, Ordering::Relaxed)
                         .is_ok()
                     {
                         break;
@@ -254,7 +272,7 @@ impl<S: Word> StripeTable<S> {
                 } else if v & (X | W) == 0 {
                     // Readers inside: announce the wait so no new reader
                     // enters, then wait for them to drain.
-                    let _ = w.compare_exchange_weak(v, v | W, success, Ordering::Relaxed);
+                    let _ = w.compare_exchange_weak(v, v | W, Ordering::Relaxed, Ordering::Relaxed);
                 } else {
                     backoff.snooze();
                 }
@@ -321,7 +339,7 @@ impl RangeLock for Stripes {
     #[inline]
     fn write(&self, start: usize, len: usize) -> Self::Write<'_> {
         let (a, b) = stripes_of(start, len);
-        self.0.write_lock(a, b, Ordering::Acquire);
+        self.0.write_lock(a, b);
         StripeWrite {
             table: &self.0,
             a,
@@ -354,7 +372,7 @@ impl RangeLock for StripesPadded {
     #[inline]
     fn write(&self, start: usize, len: usize) -> Self::Write<'_> {
         let (a, b) = stripes_of(start, len);
-        self.0.write_lock(a, b, Ordering::Acquire);
+        self.0.write_lock(a, b);
         StripeWrite {
             table: &self.0,
             a,
@@ -365,8 +383,8 @@ impl RangeLock for StripesPadded {
 
 // ------------------------------------------------------- reader slots
 
-/// Reader slots per mapping.
-pub const SLOTS: usize = 64;
+/// Reader slots per mapping (4 under loom, to keep the model small).
+pub const SLOTS: usize = if cfg!(loom) { 4 } else { 64 };
 /// Slots a reader tries before falling back to the stripe count.
 const PROBES: usize = 4;
 
@@ -412,11 +430,19 @@ fn overlaps(slot: u64, a: usize, b: usize) -> bool {
 /// other writers are excluded the usual way), then waits until no slot
 /// overlaps its range.
 ///
-/// Why it is sound: the reader's slot RMW and the writer's stripe RMW are
-/// both `SeqCst`, and each side then loads the other's location with
-/// `SeqCst`; in the single total order one of the two loads sees the
-/// other's store (store-buffer litmus test), so either the reader backs
-/// off or the writer waits. To be proven in loom (D1 step 3).
+/// Why it is sound: each side stores to its own location (reader: slot;
+/// writer: stripe word), issues `fence(SeqCst)`, then loads the other's.
+/// The two fences are ordered in the single total order of `SeqCst`
+/// operations, so the side whose fence comes second sees the other's
+/// store (C++20 [atomics.fences]): either the reader sees the writer and
+/// backs off, or the writer sees the reader's slot and waits. The loads
+/// are `Acquire`, so a reader that sees the stripe free, or a writer
+/// that sees a slot cleared, also sees the data the other side wrote.
+///
+/// The first version used `SeqCst` on the RMWs and loads instead of
+/// fences. That is also correct in C++20, but loom models `SeqCst`
+/// accesses as acquire/release only and rejects it; the fenced form is
+/// the one loom checks exactly (tests/loom.rs), so it is the one we keep.
 pub struct Slots {
     slots: Box<[Padded<AtomicU64>]>,
     stripes: StripeTable<AtomicU32>,
@@ -441,7 +467,7 @@ impl Drop for SlotRead<'_> {
 impl Slots {
     #[inline]
     fn writers_clear(&self, a: usize, b: usize) -> bool {
-        (a..b).all(|i| self.stripes.word(i).load(Ordering::SeqCst) & (X | W) == 0)
+        (a..b).all(|i| self.stripes.word(i).load(Ordering::Acquire) & (X | W) == 0)
     }
 }
 
@@ -466,9 +492,10 @@ impl RangeLock for Slots {
             let slot = &self.slots[i].0;
             if slot.load(Ordering::Relaxed) == 0
                 && slot
-                    .compare_exchange(0, value, Ordering::SeqCst, Ordering::Relaxed)
+                    .compare_exchange(0, value, Ordering::Relaxed, Ordering::Relaxed)
                     .is_ok()
             {
+                fence(Ordering::SeqCst);
                 if self.writers_clear(a, b) {
                     return SlotRead::Fast {
                         lock: self,
@@ -486,10 +513,12 @@ impl RangeLock for Slots {
     #[inline]
     fn write(&self, start: usize, len: usize) -> Self::Write<'_> {
         let (a, b) = stripes_of(start, len);
-        self.stripes.write_lock(a, b, Ordering::SeqCst);
+        self.stripes.write_lock(a, b);
+        // Dekker handshake with fast readers: see `Slots`.
+        fence(Ordering::SeqCst);
         for s in self.slots.iter() {
             let mut backoff = Backoff::new();
-            while overlaps(s.0.load(Ordering::SeqCst), a, b) {
+            while overlaps(s.0.load(Ordering::Acquire), a, b) {
                 backoff.snooze();
             }
         }
@@ -501,9 +530,367 @@ impl RangeLock for Slots {
     }
 }
 
+// ------------------------------------------------ grouped reader slots
+
+/// Stripe groups for [`GroupedSlots`] (stripe `s` is in group `s % GROUPS`).
+pub const GROUPS: usize = if cfg!(loom) { 2 } else { 16 };
+/// Slots per group: at least the core count of the machines we target,
+/// so each thread of a hot stripe has a line of its own.
+pub const GROUP_SLOTS: usize = if cfg!(loom) { 2 } else { 32 };
+
+/// Reader slots sharded by stripe group (iteration 2 of REVIEW R1, after
+/// `Slots` measured a 64-slot scan per write: 45 M writes/s single
+/// thread, and 1 M/s for a writer next to 32 busy readers).
+///
+/// A reader of a single stripe `s` publishes in group `s % GROUPS`; a
+/// writer scans only the groups of the stripes it takes. Readers of
+/// other stripes write lines in other groups, so a writer's scan touches
+/// lines nobody is modifying. A read that spans two or more stripes takes
+/// the stripe counts (slow path): a fast reader is only ever visible in
+/// the group of its one stripe, which is the group the writer of that
+/// stripe scans. Same handshake as [`Slots`] otherwise.
+pub struct GroupedSlots {
+    slots: Box<[Padded<AtomicU64>]>,
+    stripes: StripeTable<AtomicU32>,
+}
+
+/// Read guard of [`GroupedSlots`].
+pub enum GroupedRead<'a> {
+    Fast {
+        lock: &'a GroupedSlots,
+        slot: usize,
+    },
+    Slow {
+        lock: &'a GroupedSlots,
+        a: usize,
+        b: usize,
+    },
+}
+
+impl Drop for GroupedRead<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        match *self {
+            GroupedRead::Fast { lock, slot } => lock.slots[slot].0.store(0, Ordering::Release),
+            GroupedRead::Slow { lock, a, b } => lock.stripes.read_unlock(a, b),
+        }
+    }
+}
+
+impl RangeLock for GroupedSlots {
+    type Read<'a> = GroupedRead<'a>;
+    type Write<'a> = StripeWrite<'a, AtomicU32>;
+    const NAME: &'static str = "reader slots, grouped by stripe";
+    fn new(len: usize) -> Self {
+        Self {
+            slots: (0..GROUPS * GROUP_SLOTS)
+                .map(|_| Padded(AtomicU64::new(0)))
+                .collect(),
+            stripes: StripeTable::new(len),
+        }
+    }
+
+    #[inline]
+    fn read(&self, start: usize, len: usize) -> Self::Read<'_> {
+        let (a, b) = stripes_of(start, len);
+        if b == a + 1 {
+            let group = (a % GROUPS) * GROUP_SLOTS;
+            let home = thread_index() % GROUP_SLOTS;
+            let value = encode(a, b);
+            for probe in 0..PROBES.min(GROUP_SLOTS) {
+                let i = group + (home + probe) % GROUP_SLOTS;
+                let slot = &self.slots[i].0;
+                if slot.load(Ordering::Relaxed) == 0
+                    && slot
+                        .compare_exchange(0, value, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    fence(Ordering::SeqCst);
+                    if self.stripes.word(a).load(Ordering::Acquire) & (X | W) == 0 {
+                        return GroupedRead::Fast {
+                            lock: self,
+                            slot: i,
+                        };
+                    }
+                    slot.store(0, Ordering::Release);
+                    break;
+                }
+            }
+        }
+        self.stripes.read_lock(a, b);
+        GroupedRead::Slow { lock: self, a, b }
+    }
+
+    #[inline]
+    fn write(&self, start: usize, len: usize) -> Self::Write<'_> {
+        let (a, b) = stripes_of(start, len);
+        self.stripes.write_lock(a, b);
+        // Dekker handshake with fast readers: see `Slots`.
+        fence(Ordering::SeqCst);
+        // Each group once, even when the range covers more stripes than
+        // there are groups.
+        for g in a..b.min(a + GROUPS) {
+            let base = (g % GROUPS) * GROUP_SLOTS;
+            for s in &self.slots[base..base + GROUP_SLOTS] {
+                let mut backoff = Backoff::new();
+                while overlaps(s.0.load(Ordering::Acquire), a, b) {
+                    backoff.snooze();
+                }
+            }
+        }
+        StripeWrite {
+            table: &self.stripes,
+            a,
+            b,
+        }
+    }
+}
+
+// ------------------------------------------------- biased stripes (BRAVO)
+
+/// Readers may take the slot fast path on this stripe.
+const B: u32 = 1 << 29;
+/// Reader count of a [`Bravo`] stripe word.
+const BCOUNT: u32 = B - 1;
+/// A writer that revoked the bias keeps it off for this many times the
+/// revocation cost (BRAVO's N = 9: revocation is at most ~10% of a
+/// writer's time).
+const INHIBIT_FACTOR: u64 = 9;
+
+/// One stripe of [`Bravo`]: its word and the time before which readers
+/// may not re-enable the bias. One per 128-byte block (no false sharing
+/// between stripes).
+#[repr(align(128))]
+pub struct BiasedStripe {
+    word: AtomicU32,
+    inhibit_until: AtomicU64,
+}
+
+/// Nanoseconds since the first call (monotonic). Not modeled by loom, so
+/// unused under it.
+#[cfg(not(loom))]
+fn now_ns() -> u64 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+/// Biased stripes with reader slots: BRAVO (Dice and Kogan, USENIX ATC
+/// 2019) applied per stripe. Iteration 3 of REVIEW R1, after [`Slots`]
+/// and [`GroupedSlots`] measured the cost of scanning slots on every
+/// write.
+///
+/// Each stripe word carries `X` (writer holds), `W` (writer waits), `B`
+/// (bias: fast readers allowed) and a reader count.
+///
+/// - **Fast read.** If `B` is set and no writer holds or waits: publish
+///   the stripe range in a slot of the thread's own, `fence(SeqCst)`,
+///   re-check the word. Writes one line no other core writes.
+/// - **Slow read.** Count in the stripe word, as [`StripesPadded`]. If
+///   the bias is off and its inhibit time has passed, turn it back on.
+/// - **Write.** Take `X` in each stripe word, which also clears `B`. If
+///   any word had `B`, this writer revokes the bias: `fence(SeqCst)`,
+///   wait for overlapping slots to empty, then inhibit the bias for
+///   `INHIBIT_FACTOR` times what that cost. A writer of a stripe whose
+///   bias is already off does no scan at all.
+///
+/// Why a writer that saw no `B` needs no scan: a reader is on the fast
+/// path only if its re-check, after its fence, saw `B`. `B` is cleared
+/// only by a writer that then scans, and set only by a slow reader
+/// while no writer holds the stripe. The word's RMWs are totally ordered,
+/// so a writer whose RMW reads no `B` follows the revoking writer, whose
+/// scan waited out every fast reader that could have seen the old `B`;
+/// readers whose fence came after the revoking writer's fence see `B`
+/// clear and take the slow path. Checked by loom (tests/loom.rs).
+pub struct Bravo {
+    slots: Box<[Padded<AtomicU64>]>,
+    stripes: Box<[BiasedStripe]>,
+}
+
+/// Read guard of [`Bravo`].
+pub enum BravoRead<'a> {
+    Fast { lock: &'a Bravo, slot: usize },
+    Slow { lock: &'a Bravo, a: usize, b: usize },
+}
+
+impl Drop for BravoRead<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        match *self {
+            BravoRead::Fast { lock, slot } => lock.slots[slot].0.store(0, Ordering::Release),
+            BravoRead::Slow { lock, a, b } => {
+                for i in a..b {
+                    lock.stripes[i].word.fetch_sub(1, Ordering::Release);
+                }
+            }
+        }
+    }
+}
+
+/// Write guard of [`Bravo`].
+pub struct BravoWrite<'a> {
+    lock: &'a Bravo,
+    a: usize,
+    b: usize,
+}
+
+impl Drop for BravoWrite<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        for i in self.a..self.b {
+            self.lock.stripes[i].word.store(0, Ordering::Release);
+        }
+    }
+}
+
+impl Bravo {
+    #[inline]
+    fn fast_read(&self, a: usize, b: usize) -> Option<usize> {
+        let ok = |v: u32| v & (X | W | B) == B;
+        if !(a..b).all(|i| ok(self.stripes[i].word.load(Ordering::Relaxed))) {
+            return None;
+        }
+        let value = encode(a, b);
+        let home = thread_index() % SLOTS;
+        for probe in 0..PROBES {
+            let i = (home + probe) % SLOTS;
+            let slot = &self.slots[i].0;
+            if slot.load(Ordering::Relaxed) == 0
+                && slot
+                    .compare_exchange(0, value, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                fence(Ordering::SeqCst);
+                if (a..b).all(|j| ok(self.stripes[j].word.load(Ordering::Acquire))) {
+                    return Some(i);
+                }
+                slot.store(0, Ordering::Release);
+                return None;
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn slow_read(&self, a: usize, b: usize) {
+        for i in a..b {
+            let w = &self.stripes[i].word;
+            let mut backoff = Backoff::new();
+            loop {
+                let v = w.load(Ordering::Relaxed);
+                if v & (X | W) == 0 {
+                    if w.compare_exchange_weak(v, v + 1, Ordering::Acquire, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        if v & B == 0 && self.bias_allowed(i) {
+                            // Holding a read count: no writer holds the
+                            // stripe, so setting B cannot race a revocation
+                            // that already scanned.
+                            w.fetch_or(B, Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                } else {
+                    backoff.snooze();
+                }
+            }
+        }
+    }
+
+    #[cfg(not(loom))]
+    #[inline]
+    fn bias_allowed(&self, i: usize) -> bool {
+        now_ns() >= self.stripes[i].inhibit_until.load(Ordering::Relaxed)
+    }
+
+    /// Under loom the bias always comes back: deterministic, and it makes
+    /// the model visit every revocation path.
+    #[cfg(loom)]
+    #[inline]
+    fn bias_allowed(&self, _: usize) -> bool {
+        true
+    }
+}
+
+impl RangeLock for Bravo {
+    type Read<'a> = BravoRead<'a>;
+    type Write<'a> = BravoWrite<'a>;
+    const NAME: &'static str = "biased stripes + slots (BRAVO)";
+    fn new(len: usize) -> Self {
+        let n = (len >> STRIPE_SHIFT).max(1) + 1;
+        Self {
+            slots: (0..SLOTS).map(|_| Padded(AtomicU64::new(0))).collect(),
+            stripes: (0..n)
+                .map(|_| BiasedStripe {
+                    word: AtomicU32::new(0),
+                    inhibit_until: AtomicU64::new(0),
+                })
+                .collect(),
+        }
+    }
+
+    #[inline]
+    fn read(&self, start: usize, len: usize) -> Self::Read<'_> {
+        let (a, b) = stripes_of(start, len);
+        if let Some(slot) = self.fast_read(a, b) {
+            return BravoRead::Fast { lock: self, slot };
+        }
+        self.slow_read(a, b);
+        BravoRead::Slow { lock: self, a, b }
+    }
+
+    #[inline]
+    fn write(&self, start: usize, len: usize) -> Self::Write<'_> {
+        let (a, b) = stripes_of(start, len);
+        let mut revoked = false;
+        for i in a..b {
+            let w = &self.stripes[i].word;
+            let mut backoff = Backoff::new();
+            loop {
+                let v = w.load(Ordering::Relaxed);
+                if v & (X | BCOUNT) == 0 {
+                    if w.compare_exchange_weak(v, X, Ordering::Acquire, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        revoked |= v & B != 0;
+                        break;
+                    }
+                } else if v & (X | W) == 0 {
+                    let _ = w.compare_exchange_weak(v, v | W, Ordering::Relaxed, Ordering::Relaxed);
+                } else {
+                    backoff.snooze();
+                }
+            }
+        }
+        if revoked {
+            #[cfg(not(loom))]
+            let t0 = now_ns();
+            fence(Ordering::SeqCst);
+            for s in self.slots.iter() {
+                let mut backoff = Backoff::new();
+                while overlaps(s.0.load(Ordering::Acquire), a, b) {
+                    backoff.snooze();
+                }
+            }
+            #[cfg(not(loom))]
+            {
+                let t1 = now_ns();
+                let until = t1 + INHIBIT_FACTOR * (t1 - t0).max(1);
+                for i in a..b {
+                    self.stripes[i]
+                        .inhibit_until
+                        .store(until, Ordering::Relaxed);
+                }
+            }
+        }
+        BravoWrite { lock: self, a, b }
+    }
+}
+
 // ----------------------------------------------------------------- tests
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
     use std::cell::UnsafeCell;
@@ -599,6 +986,22 @@ mod tests {
     #[test]
     fn slots_exclude() {
         no_torn_records::<Slots>();
+    }
+    #[test]
+    fn bravo_excludes() {
+        no_torn_records::<Bravo>();
+    }
+    #[test]
+    fn bravo_does_not_starve_writers() {
+        writer_not_starved::<Bravo>();
+    }
+    #[test]
+    fn grouped_slots_exclude() {
+        no_torn_records::<GroupedSlots>();
+    }
+    #[test]
+    fn grouped_slots_do_not_starve_writers() {
+        writer_not_starved::<GroupedSlots>();
     }
 
     /// A writer under a steady stream of readers of the same stripe still

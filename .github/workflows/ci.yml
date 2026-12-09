@@ -3,8 +3,11 @@ name: CI
 on:
   push:
     branches: [ main, next ]
+    # Design prototypes (2.0) are not part of the crate.
+    paths-ignore: [ 'proto/**' ]
   pull_request:
     branches: [ main, next ]
+    paths-ignore: [ 'proto/**' ]
 
 env:
   CARGO_TERM_COLOR: always

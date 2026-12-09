@@ -11,5 +11,11 @@ description = "Design prototype (2.0, D1): range-lock candidates for MmapMut, me
 [dependencies]
 parking_lot = "0.12"
 
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
 [profile.release]
 debug = 1

@@ -10,8 +10,11 @@ name: Hardening
 on:
   push:
     branches: [ main, next ]
+    # Design prototypes (2.0) are not part of the crate.
+    paths-ignore: [ 'proto/**' ]
   pull_request:
     branches: [ main, next ]
+    paths-ignore: [ 'proto/**' ]
   schedule:
     # Weekly, Monday 03:17 UTC: runs the soak job as well.
     - cron: '17 3 * * 1'
