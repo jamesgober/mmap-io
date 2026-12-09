@@ -3,8 +3,9 @@ name: Hardening
 # Checks beyond the main test matrix in ci.yml: Miri over the pure
 # logic, a short run of every fuzz target, the test suite on 32-bit
 # targets, the full-disk regression test on a 1 MiB file system,
-# ThreadSanitizer over the concurrency tests, and (on a
-# schedule or on demand) the long-running soak tests.
+# ThreadSanitizer over the concurrency tests, AddressSanitizer over
+# the unit and integration tests, and (on a schedule or on demand)
+# the long-running soak tests.
 
 on:
   push:
@@ -184,6 +185,31 @@ jobs:
           --test raw_concurrency
           --test soundness_regressions
           --test atomic_view_resize_safety
+
+  # AddressSanitizer (with LeakSanitizer) over the unit and integration
+  # tests: out-of-bounds and use-after-free on the heap, stack and
+  # globals, and leaks. ASan does not check accesses inside mapped file
+  # pages; the crate's own range checks and their tests cover those.
+  asan:
+    name: AddressSanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: -Zsanitizer=address
+      RUSTDOCFLAGS: -Zsanitizer=address
+      ASAN_OPTIONS: detect_leaks=1
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust (nightly + rust-src)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Unit and integration tests under ASan
+        run: >-
+          cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --all-features
+          --lib --tests
 
   # Long-running tests, ignored in normal runs. Weekly and on demand.
   soak:
