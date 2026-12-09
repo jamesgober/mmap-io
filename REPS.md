@@ -465,13 +465,18 @@ The crate has a minimal direct dependency set:
 
 | Dependency      | Purpose                                       | Required |
 |-----------------|-----------------------------------------------|----------|
-| `memmap2`       | Platform abstraction over `mmap` / `MapView`  | Yes      |
 | `parking_lot`   | `RwLock` for interior mutability (`send_guard` feature, so guard-holding views can be `Send`) | Yes |
 | `libc`          | POSIX syscall declarations                    | Unix only |
 | `log`           | Standard logging facade                       | Yes      |
 | `blocking`      | Runtime-agnostic thread pool for async helpers | `async` |
 | `notify`        | Native file-change events                     | `watch`  |
 | `bytes`         | `bytes::Bytes` conversions                    | `bytes`  |
+
+The mapping layer (`src/raw/`) calls `mmap` / `MapViewOfFile` directly:
+`memmap2` was a required dependency until 1.1.0 and is no longer used.
+The Windows functions are declared in the crate's own `extern "system"`
+blocks (they live in `kernel32.dll`, which every Rust program links),
+so there is no `windows-sys` dependency.
 
 `MmapIoError` implements `Display` and `std::error::Error` by hand;
 no derive crate is used. `tokio` is a dev-dependency only (tests).
