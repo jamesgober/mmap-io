@@ -22,6 +22,10 @@ pub enum FlushPolicy {
     #[default]
     Never,
     /// Alias of Never for semantic clarity when using the builder API.
+    #[deprecated(
+        since = "1.3.0",
+        note = "identical to `FlushPolicy::Never`; use that. Removed in 2.0, see docs/MIGRATION_1.x_TO_2.0.md"
+    )]
     Manual,
     /// Flush after every write/update_region call.
     Always,

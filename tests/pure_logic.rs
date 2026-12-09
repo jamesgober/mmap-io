@@ -6,6 +6,10 @@
 //! Miri (`cargo +nightly miri test --test pure_logic`). Keep it that
 //! way: tests that need a mapping belong in another file.
 
+// These tests still cover the items deprecated in 1.3.0 (aliases and
+// file helpers that 2.0 removes); they stay until those items are gone.
+#![allow(deprecated)]
+
 use std::error::Error as _;
 use std::io;
 

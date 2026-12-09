@@ -102,6 +102,9 @@ fn check_result<T>(r: Result<T, MmapIoError>, offset: u64, len: u64, size: usize
 fuzz_target!(|input: Input| {
     let initial = u64::from(input.initial) % MAX_SIZE + 1;
     let policy = match input.policy {
+        // Deprecated alias of `Never` (1.3.0); still fuzzed until 2.0
+        // removes it.
+        #[allow(deprecated)]
         Policy::Manual => FlushPolicy::Manual,
         Policy::Always => FlushPolicy::Always,
         Policy::EveryBytes(n) => FlushPolicy::EveryBytes(usize::from(n)),

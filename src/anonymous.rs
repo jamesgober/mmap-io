@@ -438,7 +438,7 @@ impl AnonymousMmap {
     /// is responsible for ensuring no aliasing mutable references
     /// exist for any byte they write to via this pointer.
     ///
-    /// Since 1.2.1 this takes a recursive read lock to read the address,
+    /// Since 1.3.0 this takes a recursive read lock to read the address,
     /// as `MemoryMappedFile::as_mut_ptr` does, instead of the write lock:
     /// a thread that holds a view of the mapping no longer blocks on
     /// itself when it asks for the pointer.
