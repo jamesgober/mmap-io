@@ -2753,9 +2753,9 @@ View the [CHANGELOG](../CHANGELOG.md).
     <br>
     <h2>LICENSE</h2>
     <p>
-        Licensed under the <b>Apache License</b>, <b>Version 2.0</b>. 
+        Licensed under either the <b>Apache License, Version 2.0</b> or the <b>MIT license</b>, at your option.
         <br>
-        See <b><a href="../LICENSE">LICENSE</a></b> file for details.
+        See <b><a href="../LICENSE-APACHE">LICENSE-APACHE</a></b> and <b><a href="../LICENSE-MIT">LICENSE-MIT</a></b>.
     </p>
 </div>
 
