@@ -120,9 +120,10 @@ pub struct Inner {
     // recording its failure. Without it a flush that starts while
     // another one is failing can call the OS before the failure is
     // stored and get `Ok`: on Linux the kernel reports a failed
-    // write-back to only one sync per open file. Lock order: may be
-    // taken while holding a read guard of the mapping, never while
-    // holding the write guard; its holder takes only `read_recursive`.
+    // write-back to only one sync per open file. Lock order: taken
+    // after the mapping's read guard (or with no mapping lock held),
+    // never while holding the write guard, and its holder never waits
+    // for the mapping lock.
     pub(crate) sync_lock: std::sync::Mutex<()>,
     // Time-based flusher background thread (used only when
     // FlushPolicy::EveryMillis is selected on the builder path). Held
@@ -298,6 +299,16 @@ impl NewFile {
 /// the `EveryMillis` worker can flush without holding a
 /// `MemoryMappedFile` handle (see `Drop for MemoryMappedFile`).
 fn flush_rw_inner(inner: &Inner, lock: &RwLock<RawMmapMut>) -> Result<()> {
+    // Lock order: the mapping's read guard first (where the OS call
+    // needs the view), then `sync_lock`, as in `flush_range`. Waiting
+    // for the read guard while holding `sync_lock` deadlocks: a
+    // `flush_range` holding a read guard waits for `sync_lock`, a
+    // writer waits for that reader, and `read_recursive` from a thread
+    // that holds no read guard parks behind the waiting writer.
+    #[cfg(not(target_os = "linux"))]
+    let guard = lock.read_recursive();
+    #[cfg(target_os = "linux")]
+    let _ = lock;
     let _serial = inner
         .sync_lock
         .lock()
@@ -322,17 +333,17 @@ fn flush_rw_inner(inner: &Inner, lock: &RwLock<RawMmapMut>) -> Result<()> {
         return Err(inner.record_flush_error(e.to_string()));
     }
     #[cfg(target_os = "linux")]
-    let result = {
-        let _ = lock;
-        inner.file.sync_data()
-    };
+    let result = inner.file.sync_data();
+    // `FlushFileBuffers` waits for the device; writers need not wait
+    // with it, so the read guard is released before it.
     #[cfg(windows)]
     let result = {
-        let started = lock.read_recursive().flush_async();
+        let started = guard.flush_async();
+        drop(guard);
         started.and_then(|()| inner.file.sync_data())
     };
     #[cfg(not(any(target_os = "linux", windows)))]
-    let result = lock.read_recursive().flush();
+    let result = guard.flush();
     if let Err(e) = result {
         inner
             .written_since_last_flush
