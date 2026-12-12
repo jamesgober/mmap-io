@@ -29,7 +29,8 @@ use crate::raw::{RawMmap, RawMmapMut, RawMmapOptions};
 
 use crate::flush::FlushPolicy;
 
-use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use crate::map_lock::{MapLock, ReadGuard, WriteGuard};
+use parking_lot::RwLock;
 
 use crate::errors::{MmapIoError, Result};
 use crate::registry::{Access, Acquired, Claim};
@@ -298,15 +299,15 @@ impl NewFile {
 /// The body of `MemoryMappedFile::flush_rw`, on the shared state, so
 /// the `EveryMillis` worker can flush without holding a
 /// `MemoryMappedFile` handle (see `Drop for MemoryMappedFile`).
-fn flush_rw_inner(inner: &Inner, lock: &RwLock<RawMmapMut>) -> Result<()> {
+fn flush_rw_inner(inner: &Inner, lock: &MapLock<RawMmapMut>) -> Result<()> {
     // Lock order: the mapping's read guard first (where the OS call
     // needs the view), then `sync_lock`, as in `flush_range`. Waiting
     // for the read guard while holding `sync_lock` deadlocks: a
     // `flush_range` holding a read guard waits for `sync_lock`, a
-    // writer waits for that reader, and `read_recursive` from a thread
-    // that holds no read guard parks behind the waiting writer.
+    // writer waits for that reader, and a read from a thread that holds
+    // no read guard waits behind the waiting writer.
     #[cfg(not(target_os = "linux"))]
-    let guard = lock.read_recursive();
+    let guard = lock.read();
     #[cfg(target_os = "linux")]
     let _ = lock;
     let _serial = inner
@@ -435,29 +436,30 @@ fn map_rw_inner(path: PathBuf, file: File, len: u64, claim: Claim) -> Result<Inn
         file,
         MmapMode::ReadWrite,
         len,
-        MapVariant::Rw(RwLock::new(mmap)),
+        MapVariant::Rw(MapLock::new(mmap)),
         claim,
     ))
 }
 
-#[doc(hidden)]
-pub enum MapVariant {
+pub(crate) enum MapVariant {
     /// Read-only mapping: `ReadOnly`, and `CopyOnWrite` without the
     /// writable opt-in (the same read-only mapping 1.0 used for it).
     /// Never written or remapped, so readers need no lock.
     Ro(RawMmap),
-    Rw(RwLock<RawMmapMut>),
+    Rw(MapLock<RawMmapMut>),
     /// Writable copy-on-write mapping (opt-in, `map_copy`). Writes go
     /// to private pages and never reach the file. Locked exactly like
-    /// `Rw`: writers take the write lock, readers a read guard.
-    Cow(RwLock<RawMmapMut>),
+    /// `Rw`: writers take the write lock, readers a read guard. Built
+    /// only with the `cow` feature.
+    #[cfg_attr(not(feature = "cow"), allow(dead_code))]
+    Cow(MapLock<RawMmapMut>),
 }
 
 impl MapVariant {
     /// The lock of a writable mapping (`Rw` or writable `Cow`); `None`
     /// for `Ro`.
     #[inline]
-    pub(crate) fn locked(&self) -> Option<&RwLock<RawMmapMut>> {
+    pub(crate) fn locked(&self) -> Option<&MapLock<RawMmapMut>> {
         match self {
             MapVariant::Ro(_) => None,
             MapVariant::Rw(lock) | MapVariant::Cow(lock) => Some(lock),
@@ -704,7 +706,7 @@ impl MemoryMappedFile {
             file,
             MmapMode::ReadWrite,
             size,
-            MapVariant::Rw(RwLock::new(mmap)),
+            MapVariant::Rw(MapLock::new(mmap)),
             claim,
         )))
     }
@@ -850,11 +852,11 @@ impl MemoryMappedFile {
     /// out of callers keeps the read-only path above small.
     fn as_slice_locked<'a>(
         &'a self,
-        lock: &'a RwLock<RawMmapMut>,
+        lock: &'a MapLock<RawMmapMut>,
         offset: u64,
         len: u64,
     ) -> Result<MappedSlice<'a>> {
-        let map = MapRead::Guarded(lock.read_recursive());
+        let map = MapRead::Guarded(lock.read());
         let (start, end) = slice_range(offset, len, map.len() as u64)?;
         map.into_view(&self.inner.views, start..end)
     }
@@ -1087,7 +1089,7 @@ impl MemoryMappedFile {
         }
         let map = match &self.inner.map {
             MapVariant::Ro(m) => MapRead::Shared(m),
-            MapVariant::Rw(lock) | MapVariant::Cow(lock) => match lock.try_read_recursive() {
+            MapVariant::Rw(lock) | MapVariant::Cow(lock) => match lock.try_read() {
                 Some(guard) => MapRead::Guarded(guard),
                 None => return Ok(None),
             },
@@ -1207,7 +1209,7 @@ impl MemoryMappedFile {
             // so readers can proceed: `flush_rw` only takes recursive
             // read guards, which this read guard satisfies at once, so
             // the call never waits for another holder.
-            let guard = RwLockWriteGuard::downgrade(guard);
+            let guard = WriteGuard::downgrade(guard);
             let flushed = self.flush_rw(lock);
             drop(guard);
             flushed?;
@@ -1380,7 +1382,7 @@ impl MemoryMappedFile {
     ///   read guard; `FlushFileBuffers` (`File::sync_data`), which waits
     ///   for the device, runs after the guard is released.
     /// - Other Unix: `msync(MS_SYNC)` under the read guard, as before.
-    fn flush_rw(&self, lock: &RwLock<RawMmapMut>) -> Result<()> {
+    fn flush_rw(&self, lock: &MapLock<RawMmapMut>) -> Result<()> {
         flush_rw_inner(&self.inner, lock)
     }
 
@@ -1451,7 +1453,7 @@ impl MemoryMappedFile {
                 Ok(())
             }
             MapVariant::Rw(lock) => {
-                let guard = lock.read_recursive();
+                let guard = lock.read();
                 let (start, end) = slice_range(offset, len, guard.len() as u64)?;
                 if start == 0 && end == guard.len() {
                     drop(guard);
@@ -1516,7 +1518,7 @@ impl MemoryMappedFile {
         match &self.inner.map {
             MapVariant::Ro(_) | MapVariant::Cow(_) => Ok(()),
             MapVariant::Rw(lock) => {
-                let guard = lock.read_recursive();
+                let guard = lock.read();
                 let len = guard.len();
                 self.schedule_mapped(&guard, 0, len)
             }
@@ -1579,7 +1581,7 @@ impl MemoryMappedFile {
                 Ok(())
             }
             MapVariant::Rw(lock) => {
-                let guard = lock.read_recursive();
+                let guard = lock.read();
                 let (start, end) = slice_range(offset, len, guard.len() as u64)?;
                 self.schedule_mapped(&guard, start, end - start)
             }
@@ -2151,7 +2153,7 @@ impl MemoryMappedFile {
     pub unsafe fn as_ptr(&self) -> *const u8 {
         match &self.inner.map {
             MapVariant::Ro(m) => m.as_ptr(),
-            MapVariant::Rw(lock) | MapVariant::Cow(lock) => lock.read_recursive().as_ptr(),
+            MapVariant::Rw(lock) | MapVariant::Cow(lock) => lock.read().as_ptr(),
         }
     }
 
@@ -2179,7 +2181,7 @@ impl MemoryMappedFile {
         // comes from the raw mapping's base pointer (not from a
         // `&[u8]`), so writing through it is permitted.
         let lock = self.write_lock("as_mut_ptr requires a writable mapping")?;
-        let guard = lock.read_recursive();
+        let guard = lock.read();
         // Writes through the pointer are invisible to us; count the
         // whole mapping as pending so EveryMillis/EveryBytes still see
         // a dirty mapping (no-op for copy-on-write).
@@ -2309,7 +2311,7 @@ pub(crate) enum MapRead<'a> {
     /// RO mapping.
     Shared(&'a [u8]),
     /// RW / writable COW mapping, read-locked.
-    Guarded(RwLockReadGuard<'a, RawMmapMut>),
+    Guarded(ReadGuard<'a, RawMmapMut>),
 }
 
 impl<'a> MapRead<'a> {
@@ -2389,14 +2391,14 @@ impl MemoryMappedFile {
     pub(crate) fn map_read(&self) -> MapRead<'_> {
         match &self.inner.map {
             MapVariant::Ro(m) => MapRead::Shared(m),
-            MapVariant::Rw(lock) | MapVariant::Cow(lock) => MapRead::Guarded(lock.read_recursive()),
+            MapVariant::Rw(lock) | MapVariant::Cow(lock) => MapRead::Guarded(lock.read()),
         }
     }
 
     /// The lock of a writable (`ReadWrite` or writable `CopyOnWrite`)
     /// mapping, or `InvalidMode` for a read-only one: `msg` for
     /// `ReadOnly`, a pointer to the writable opt-in for `CopyOnWrite`.
-    pub(crate) fn write_lock(&self, msg: &'static str) -> Result<&RwLock<RawMmapMut>> {
+    pub(crate) fn write_lock(&self, msg: &'static str) -> Result<&MapLock<RawMmapMut>> {
         self.inner.map.locked().ok_or(MmapIoError::InvalidMode(
             if self.inner.mode == MmapMode::CopyOnWrite {
                 ERR_COW_READ_ONLY
@@ -2500,7 +2502,7 @@ fn cow_inner(path: PathBuf, file: File, len: u64, writable: bool, claim: Claim) 
         // current length (see `map_ro_inner`), so the window lies inside
         // the file.
         // Contract: `crate::raw::RawMmapOptions::map_copy` (see `docs/SAFETY.md`, raw mapping layer).
-        MapVariant::Cow(RwLock::new(unsafe {
+        MapVariant::Cow(MapLock::new(unsafe {
             opts.map_copy_with_file_len(&file, len)?
         }))
     } else {
@@ -2842,11 +2844,11 @@ impl MemoryMappedFile {
     /// `as_slice_locked` for why it is out of line.
     fn read_into_locked(
         &self,
-        lock: &RwLock<RawMmapMut>,
+        lock: &MapLock<RawMmapMut>,
         offset: u64,
         buf: &mut [u8],
     ) -> Result<()> {
-        let map = MapRead::Guarded(lock.read_recursive());
+        let map = MapRead::Guarded(lock.read());
         let (start, _end) = slice_range(offset, buf.len() as u64, map.len() as u64)?;
         map.copy_to(&self.inner.views, start, buf);
         Ok(())
@@ -2904,9 +2906,7 @@ impl MemoryMappedFile {
     fn base_addr(&self) -> Option<usize> {
         match &self.inner.map {
             MapVariant::Ro(m) => Some(m.as_ptr() as usize),
-            MapVariant::Rw(lock) | MapVariant::Cow(lock) => {
-                Some(lock.read_recursive().as_ptr() as usize)
-            }
+            MapVariant::Rw(lock) | MapVariant::Cow(lock) => Some(lock.read().as_ptr() as usize),
         }
     }
 }
@@ -3449,7 +3449,7 @@ impl MemoryMappedFileBuilder {
             file,
             MmapMode::ReadWrite,
             len,
-            MapVariant::Rw(RwLock::new(mmap)),
+            MapVariant::Rw(MapLock::new(mmap)),
             claim,
         );
         let mmap_file = MemoryMappedFile::from_inner(Inner {
@@ -3616,7 +3616,7 @@ fn sub_slice_ptr(guard: &RawMmapMut, range: std::ops::Range<usize>) -> *const [u
 /// For file-backed mappings, dropping it adds its length to
 /// [`MemoryMappedFile::pending_bytes`]; the bytes are assumed written.
 pub struct MappedSliceMut<'a> {
-    guard: RwLockWriteGuard<'a, RawMmapMut>,
+    guard: WriteGuard<'a, RawMmapMut>,
     range: std::ops::Range<usize>,
     /// Pending-bytes counter of the owning `MemoryMappedFile`; `None`
     /// for `AnonymousMmap`, which has nothing to flush.
@@ -3628,7 +3628,7 @@ impl<'a> MappedSliceMut<'a> {
     /// lifetime. Used by `AnonymousMmap`, which has no flush
     /// accounting.
     pub(crate) fn guarded(
-        guard: RwLockWriteGuard<'a, RawMmapMut>,
+        guard: WriteGuard<'a, RawMmapMut>,
         range: std::ops::Range<usize>,
     ) -> Self {
         Self {
@@ -3719,7 +3719,7 @@ enum MappedSliceInner<'a> {
     /// range arithmetic or bounds checks.
     Guarded {
         _reg: PlainReg<'a>,
-        _guard: RwLockReadGuard<'a, RawMmapMut>,
+        _guard: ReadGuard<'a, RawMmapMut>,
         bytes: *const [u8],
     },
     /// Owned copy of the bytes, used for iterator items that overlap a
@@ -3735,10 +3735,9 @@ enum MappedSliceInner<'a> {
 // writable COW the held read guard excludes every writer and the
 // plain-view registration excludes atomic views of the same bytes. `Owned` holds
 // a `&[u8]` and `Snapshot` a `Box<[u8]>`, both `Send + Sync`.
-// `Guarded` holds a parking_lot read guard, which is `Send` because
-// this crate enables parking_lot's `send_guard` feature (checked at
-// compile time by `_ASSERT_GUARDS_SEND_SYNC` below) and `Sync` because
-// `RawMmapMut` is `Sync`, plus a `PlainReg` (a shared reference to the
+// `Guarded` holds a `MapLock` read guard, which is `Send` and `Sync`
+// because `RawMmapMut` is `Send + Sync` (checked at compile time by
+// `_ASSERT_GUARDS_SEND_SYNC` below), plus a `PlainReg` (a shared reference to the
 // `Sync` registry and two indices, or nothing without the `atomic`
 // feature). The raw `bytes` pointer is only a cached view of memory
 // owned by that guarded mapping, so moving or sharing it across
@@ -3749,13 +3748,13 @@ unsafe impl Sync for MappedSlice<'_> {}
 
 /// Compile-time proof that the guards stored in `MappedSlice`,
 /// `MappedSliceMut`, the iterators, and the atomic views are
-/// `Send + Sync`. This fails to build if parking_lot's `send_guard`
-/// feature is ever dropped, which would make the `unsafe impl Send`
-/// blocks in this crate unsound.
+/// `Send + Sync`. This fails to build if a change to `MapLock` ever
+/// makes its guards `!Send` or `!Sync`, which would make the
+/// `unsafe impl Send` blocks in this crate unsound.
 const _ASSERT_GUARDS_SEND_SYNC: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<RwLockReadGuard<'static, RawMmapMut>>();
-    assert_send_sync::<RwLockWriteGuard<'static, RawMmapMut>>();
+    assert_send_sync::<ReadGuard<'static, RawMmapMut>>();
+    assert_send_sync::<WriteGuard<'static, RawMmapMut>>();
 };
 
 impl<'a> MappedSlice<'a> {
@@ -3778,7 +3777,7 @@ impl<'a> MappedSlice<'a> {
     /// validate the range against `guard.len()` first.
     #[inline]
     pub(crate) fn guarded(
-        guard: RwLockReadGuard<'a, RawMmapMut>,
+        guard: ReadGuard<'a, RawMmapMut>,
         reg: PlainReg<'a>,
         range: std::ops::Range<usize>,
     ) -> Self {
