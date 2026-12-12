@@ -221,6 +221,22 @@ impl<T> MapLock<T> {
     /// Exclusive access. Waits for other writers and for every reader.
     #[inline]
     pub(crate) fn write(&self) -> WriteGuard<'_, T> {
+        // Uncontended: no bias, no readers, nobody waiting or parked. One
+        // compare-and-swap, inline, as `parking_lot` does; everything else
+        // goes through `take_exclusive`.
+        if self
+            .word
+            .0
+            .compare_exchange_weak(0, X, hs::TAKE, Ordering::Relaxed)
+            .is_ok()
+        {
+            return self.write_guard();
+        }
+        self.write_slow()
+    }
+
+    #[cold]
+    fn write_slow(&self) -> WriteGuard<'_, T> {
         let mut wait = Waiter::new();
         loop {
             if self.take_exclusive(&mut wait) {
