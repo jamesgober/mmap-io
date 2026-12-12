@@ -24,8 +24,8 @@
 //!
 //! [`MemoryMappedFile`]: crate::mmap::MemoryMappedFile
 
+use crate::map_lock::MapLock;
 use crate::raw::RawMmapMut;
-use parking_lot::RwLock;
 
 use crate::errors::{MmapIoError, Result};
 use crate::mmap::{MappedSlice, MappedSliceMut};
@@ -80,7 +80,7 @@ fn validated_len(size: u64) -> Result<usize> {
 /// # Ok::<(), mmap_io::MmapIoError>(())
 /// ```
 pub struct AnonymousMmap {
-    pub(crate) map: RwLock<RawMmapMut>,
+    pub(crate) map: MapLock<RawMmapMut>,
     len: u64,
     /// Live plain and atomic views; see `crate::views`.
     pub(crate) views: ViewRegistry,
@@ -187,7 +187,7 @@ impl AnonymousMmap {
     pub fn is_hugepage_backed(&self) -> Option<bool> {
         #[cfg(target_os = "linux")]
         {
-            let base = RawMmapMut::as_ptr(&self.map.read_recursive()) as usize;
+            let base = RawMmapMut::as_ptr(&self.map.read()) as usize;
             crate::mmap::smaps_hugepage_lookup(base)
         }
         #[cfg(not(target_os = "linux"))]
@@ -198,7 +198,7 @@ impl AnonymousMmap {
 
     fn from_raw(map: RawMmapMut, size: u64) -> Self {
         Self {
-            map: RwLock::new(map),
+            map: MapLock::new(map),
             len: size,
             views: ViewRegistry::new(),
         }
@@ -236,7 +236,7 @@ impl AnonymousMmap {
         let (start, _end) = slice_range(offset, buf.len() as u64, self.len)?;
         // Recursive: a thread that already holds a view must not
         // deadlock behind a queued writer.
-        let guard = self.map.read_recursive();
+        let guard = self.map.read();
         // SAFETY: `[start, end)` lies within the mapping (checked
         // against `self.len`, which never changes), `guard` is a read
         // guard held for the call, and every atomic view of this
@@ -281,7 +281,7 @@ impl AnonymousMmap {
             return Ok(MappedSlice::owned(&[]));
         }
         let (start, end) = slice_range(offset, len, self.len)?;
-        let guard = self.map.read_recursive();
+        let guard = self.map.read();
         let reg = self.views.register_plain(start, end)?;
         Ok(MappedSlice::guarded(guard, reg, start..end))
     }
@@ -335,7 +335,7 @@ impl AnonymousMmap {
             return Ok(Some(MappedSlice::owned(&[])));
         }
         let (start, end) = slice_range(offset, len, self.len)?;
-        let Some(guard) = self.map.try_read_recursive() else {
+        let Some(guard) = self.map.try_read() else {
             return Ok(None);
         };
         let reg = self.views.register_plain(start, end)?;
@@ -426,7 +426,7 @@ impl AnonymousMmap {
         // This expression itself only takes a read lock and reads the
         // mapping's base address; the read guard is dropped on return,
         // which is the entire point of marking the function unsafe.
-        let guard = self.map.read_recursive();
+        let guard = self.map.read();
         RawMmapMut::as_ptr(&guard)
     }
 
@@ -451,7 +451,7 @@ impl AnonymousMmap {
         // from a `&[u8]`, so writing through it is allowed; the mapping
         // is never moved (anonymous mappings do not resize), so the
         // address stays valid after the guard is released.
-        let guard = self.map.read_recursive();
+        let guard = self.map.read();
         RawMmapMut::as_ptr(&guard).cast_mut()
     }
 }

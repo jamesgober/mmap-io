@@ -26,13 +26,13 @@
 //! mapping borrow). They allocate one `Vec<u8>` per item.
 
 use crate::errors::Result;
+use crate::map_lock::{MapLock, ReadGuard};
 use crate::mmap::{MapVariant, MappedSlice, MemoryMappedFile};
 use crate::raw::RawMmapMut;
 use crate::utils::page_size;
 #[cfg(not(feature = "atomic"))]
 use crate::views::PlainReg;
 use crate::views::ViewRegistry;
-use parking_lot::{RwLock, RwLockReadGuard};
 use std::marker::PhantomData;
 
 /// Where a [`ChunkIterator`] reads its bytes from.
@@ -45,9 +45,9 @@ enum ChunkSource<'a> {
     /// each item takes its own recursive read guard from `lock` and a
     /// plain registration in `views` (or becomes a snapshot).
     Locked {
-        lock: &'a RwLock<RawMmapMut>,
+        lock: &'a MapLock<RawMmapMut>,
         views: &'a ViewRegistry,
-        pin: RwLockReadGuard<'a, RawMmapMut>,
+        pin: ReadGuard<'a, RawMmapMut>,
     },
 }
 
@@ -101,7 +101,7 @@ impl<'a> ChunkIterator<'a> {
                 views: &mmap.inner.views,
                 // Recursive so a caller that already holds a view on
                 // this thread cannot deadlock behind a queued writer.
-                pin: lock.read_recursive(),
+                pin: lock.read(),
             },
         };
         let total_len = match &source {
@@ -135,7 +135,7 @@ impl<'a> Iterator for ChunkIterator<'a> {
             // it lives. `end <= total_len` was read under the pin guard,
             // which is still held, so the range is valid.
             ChunkSource::Locked { lock, views, .. } => {
-                let guard = lock.read_recursive();
+                let guard = lock.read();
                 // Without the `atomic` feature no atomic view exists, so
                 // there is nothing to register against.
                 #[cfg(not(feature = "atomic"))]
