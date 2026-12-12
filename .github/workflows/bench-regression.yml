@@ -19,6 +19,14 @@ concurrency:
 # automatically "real regression".
 env:
   REGRESSION_LIMIT: "1.10"
+  # Benchmarks whose timed loop calls the file system (create, resize,
+  # msync / fsync) swing far more than 10% on a shared runner's disk:
+  # unchanged code (#33, #36: CI or licence edits only) failed the gate
+  # at 1.12x to 2.54x in all three rounds. They are gated at 1.5x, so a
+  # gross regression on the disk path still fails; the 10% check for
+  # them is the release-time run on a quiet machine (REPS.md section 7).
+  REGRESSION_LIMIT_IO: "1.50"
+  IO_BENCHES: "^(create_rw|grow_1MB_to_8MB|resize|microflush_overhead|schedule_vs_flush|update_region_flush)"
 
 jobs:
   bench:
@@ -94,7 +102,9 @@ jobs:
       # then head). Each ratio is relative to the fastest baseline for
       # that row (the fastest is 1.00), and throughput is "? ?/sec"
       # when a bench sets none. So field 6 is HEAD's ratio, and a value
-      # above REGRESSION_LIMIT means HEAD is that much slower than base.
+      # above the limit means HEAD is that much slower than base. The
+      # limit is REGRESSION_LIMIT, or REGRESSION_LIMIT_IO for names that
+      # match IO_BENCHES.
       # A benchmark fails the gate only if it is over the limit in all
       # three rounds. A run that parses no rows fails too, so a format
       # change cannot turn the gate into a silent pass. Benchmarks that
@@ -109,11 +119,13 @@ jobs:
             echo "== round $round"
             critcmp "pr-base-$round" "pr-head-$round" | tee "critcmp-$round.txt"
           done
-          awk -v limit="$REGRESSION_LIMIT" '
+          awk -v limit="$REGRESSION_LIMIT" -v io_limit="$REGRESSION_LIMIT_IO" -v io_re="$IO_BENCHES" '
             FNR > 2 && NF >= 9 && $2 ~ /^[0-9.]+$/ && $6 ~ /^[0-9.]+$/ {
               rows[FILENAME]++
               seen[$1]++
-              if ($6 + 0 > limit + 0) {
+              lim = ($1 ~ io_re) ? io_limit : limit
+              limit_of[$1] = lim
+              if ($6 + 0 > lim + 0) {
                 over[$1]++
                 ratios[$1] = ratios[$1] sprintf(" %.2fx", $6)
               }
@@ -130,13 +142,13 @@ jobs:
               for (name in seen) {
                 n++
                 if (over[name] == 3) {
-                  printf "::error::%s regressed in all 3 rounds: HEAD is%s base\n", name, ratios[name]
+                  printf "::error::%s regressed in all 3 rounds: HEAD is%s base (limit %sx)\n", name, ratios[name], limit_of[name]
                   bad++
                 } else if (over[name] > 0) {
                   printf "%s over the limit in %d of 3 rounds (%s ); treated as noise\n", name, over[name], ratios[name]
                 }
               }
-              printf "Compared %d benchmarks, %d over the %sx limit in all 3 rounds.\n", n, bad, limit
+              printf "Compared %d benchmarks, %d over their limit (%sx, disk-bound %sx) in all 3 rounds.\n", n, bad, limit, io_limit
               exit (bad > 0)
             }
           ' critcmp-1.txt critcmp-2.txt critcmp-3.txt
