@@ -182,7 +182,7 @@ By default, the following features are enabled:
 > Add the following to your Cargo.toml file:
 ```toml
 [dependencies]
-mmap-io = { version = "1.0.0" }
+mmap-io = { version = "1.3" }
 ```
 
 > Or install using Cargo:
@@ -198,7 +198,7 @@ Enable additional features by using the pre-defined [features flags](#features) 
 > ##### Manual Install with Features:
 ```toml
 [dependencies]
-mmap-io = { version = "1.0.0", features = ["cow", "locking"] }
+mmap-io = { version = "1.3", features = ["cow", "locking"] }
 ```
 > ##### Cargo Install with Features:
 ```bash
@@ -213,7 +213,7 @@ If you're building for minimal environments or want total control over feature f
 > ##### Manual Install without Default Features:
 ```toml
 [dependencies]
-mmap-io = { version = "1.0.0", default-features = false, features = ["locking"] }
+mmap-io = { version = "1.3", default-features = false, features = ["locking"] }
 ```
 
 > ##### Cargo Install without Default Features:

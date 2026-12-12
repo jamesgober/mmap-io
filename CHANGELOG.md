@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-11
+
+### Added
+
+- **`MemoryMappedFile::clear_flush_error()`**: clears the stored failure of an earlier flush and returns it (see "A failed flush stays failed until you clear it" under Changed).
+
 ### Performance
 
 - **Read-only accessors are inlined.** `as_slice`, `as_slice_bytes` and `read_into` are now `#[inline]`, with the read-only case resolved in the caller and the locked (read-write, writable copy-on-write) case kept out of line. Before, every call crossed the crate boundary and returned its `Result` through memory, which cost more than the bounds check and pointer the read itself needs. Measured on Windows 11 (AMD Zen 5, rustc 1.95.0, cargo release defaults, 256 MiB file, medians of 9 interleaved rounds), reading a `u64` at a random offset of a read-only mapping:
@@ -1023,7 +1029,8 @@ impls. Everything is additive; no API breaks.
 - Basic README.
 
 <!-- LINK REFERENCE -->
-[Unreleased]: https://github.com/jamesgober/mmap-io/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/jamesgober/mmap-io/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/jamesgober/mmap-io/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/jamesgober/mmap-io/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/jamesgober/mmap-io/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/jamesgober/mmap-io/compare/v1.0.0...v1.1.0
