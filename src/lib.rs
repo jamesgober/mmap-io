@@ -6,7 +6,7 @@
 //! ## What you get
 //!
 //! - **Zero-copy reads** on read-only, read-write, and copy-on-write mappings.
-//! - **Thread-safe** interior mutability via `parking_lot::RwLock`.
+//! - **Thread-safe** interior mutability via a reader-writer lock whose reads scale across cores.
 //! - **Segmented and chunked access** without loading whole files.
 //! - **Cross-platform**: Linux, macOS, Windows, with per-platform fast paths.
 //! - **Anonymous mappings** via [`AnonymousMmap`] for shared scratch memory.
@@ -69,6 +69,7 @@
 pub mod anonymous;
 pub mod errors;
 pub mod manager;
+mod map_lock;
 /// Memory-mapped file support.
 pub mod mmap;
 mod prealloc;

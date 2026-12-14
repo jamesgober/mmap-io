@@ -519,6 +519,60 @@ fn bench_atomic_contention(b: &mut Criterion) {
 #[cfg(not(feature = "atomic"))]
 fn bench_atomic_contention(_: &mut Criterion) {}
 
+/// Shared reads of one read-write mapping from 1 to 16 threads: each
+/// thread copies 8 bytes from a random offset of the first 32 KiB with
+/// `read_into`, 100,000 times. Every call takes the mapping's read
+/// lock, so this measures how reads of one mapping scale with cores.
+fn bench_rw_read_scaling(b: &mut Criterion) {
+    use std::thread;
+
+    const OPS: u64 = 100_000;
+    const SPAN: u64 = 32 * 1024;
+
+    let mut group = b.benchmark_group("rw_read_scaling");
+    group.sample_size(20);
+    group.measurement_time(Duration::from_secs(3));
+
+    let path = tmp_path("rw_read_scaling");
+    let _ = fs::remove_file(&path);
+    let mmap = std::sync::Arc::new(new_rw(&path, SPAN).expect("create_rw"));
+
+    for &n_threads in &[1u64, 2, 4, 8, 16] {
+        group.throughput(Throughput::Elements(n_threads * OPS));
+        group.bench_with_input(
+            BenchmarkId::from_parameter(n_threads),
+            &n_threads,
+            |ben, &n| {
+                ben.iter(|| {
+                    let handles: Vec<_> = (0..n)
+                        .map(|t| {
+                            let mmap = std::sync::Arc::clone(&mmap);
+                            thread::spawn(move || {
+                                let mut rng = XorShift64::new(0x9E37_79B9 ^ (t + 1));
+                                let mut buf = [0u8; 8];
+                                let mut acc = 0u64;
+                                for _ in 0..OPS {
+                                    let off = rng.next_u64() % (SPAN - 8);
+                                    mmap.read_into(off, &mut buf).expect("read_into");
+                                    acc = acc.wrapping_add(u64::from(buf[0]));
+                                }
+                                criterion::black_box(acc)
+                            })
+                        })
+                        .collect();
+                    for h in handles {
+                        h.join().expect("join");
+                    }
+                });
+            },
+        );
+    }
+
+    drop(mmap);
+    let _ = fs::remove_file(&path);
+    group.finish();
+}
+
 // ---------------------------------------------------------------------
 // Existing benches preserved from prior milestones
 // ---------------------------------------------------------------------
@@ -796,6 +850,7 @@ criterion_group! {
         bench_random_read,
         bench_sequential_write_policies,
         bench_iterator_throughput,
+        bench_rw_read_scaling,
         bench_touch_pages_large,
         bench_atomic_contention,
         bench_touch_pages,

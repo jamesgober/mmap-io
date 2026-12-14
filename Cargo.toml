@@ -41,6 +41,9 @@ blocking = { version = "1", optional = true }
 # contract. Note: parking_lot rejects `send_guard` together with its
 # `deadlock_detection` feature at compile time.
 parking_lot = { version = "0.12", features = ["send_guard"] }
+# Parking for the mapping lock (`src/map_lock.rs`); already in the tree
+# through `parking_lot`.
+parking_lot_core = "0.9"
 log = "0.4"
 # Native file-change watchers (inotify on Linux, FSEvents on macOS,
 # ReadDirectoryChangesW on Windows). Optional; activated by the
@@ -56,6 +59,11 @@ bytes = { version = "1", optional = true }
 # posix_fadvise). Only Unix code paths use it.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Model checking of the mapping lock: `RUSTFLAGS="--cfg mmap_io_loom" cargo test --release
+# --lib map_lock::loom_tests`. Never built otherwise.
+[target.'cfg(mmap_io_loom)'.dependencies]
+loom = "0.7"
 
 [dev-dependencies]
 # Benchmarking framework
@@ -142,3 +150,6 @@ required-features = ["atomic"]
 
 [package.metadata.docs.rs]
 all-features = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mmap_io_loom)"] }

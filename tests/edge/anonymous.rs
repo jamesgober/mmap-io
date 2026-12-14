@@ -199,12 +199,10 @@ fn concurrent_disjoint_writers_and_readers() {
     });
 }
 
-/// `MemoryMappedFile` takes its read guards with `read_recursive`, so a
-/// thread that holds a slice can take another one while a writer is
-/// queued. `AnonymousMmap::as_slice` uses the fair `read()`, so the
-/// second slice waits behind the queued writer, which waits for the
-/// first slice: a deadlock. API.md documents the recursive behavior for
-/// read views in general.
+/// A thread that holds a slice must be able to take another one while a
+/// writer is queued. With a lock where the second read waits behind the
+/// queued writer, which waits for the first slice, this deadlocks.
+/// API.md documents the recursive behavior for read views in general.
 #[cfg_attr(
     miri,
     ignore = "parking_lot_core futex call: Miri rejects &AtomicI32 for the *mut u32 syscall argument (dependency false positive)"

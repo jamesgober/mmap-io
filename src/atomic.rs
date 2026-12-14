@@ -65,10 +65,10 @@
 
 use crate::anonymous::AnonymousMmap;
 use crate::errors::{MmapIoError, Result};
+use crate::map_lock::{MapLock, ReadGuard};
 use crate::mmap::MemoryMappedFile;
 use crate::raw::RawMmapMut;
 use crate::views::{AtomicReg, ViewRegistry};
-use parking_lot::{RwLock, RwLockReadGuard};
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -100,7 +100,7 @@ mod private {
 /// lock) block until the view is dropped.
 pub struct AtomicView<'a, T> {
     _reg: AtomicReg<'a>,
-    _guard: RwLockReadGuard<'a, RawMmapMut>,
+    _guard: ReadGuard<'a, RawMmapMut>,
     ptr: *const T,
     /// The mapping's pending-bytes counter (`None` when writes are not
     /// tracked: copy-on-write); see `Drop`.
@@ -119,10 +119,9 @@ impl<T> Drop for AtomicView<'_, T> {
 }
 
 // SAFETY: AtomicView is safe to send to another thread because:
-// - The read guard is Send (this crate enables parking_lot's
-//   `send_guard` feature; the compile-time assertion
-//   `_ASSERT_GUARDS_SEND_SYNC` in mmap.rs fails the build otherwise)
-//   and Sync (`RawMmapMut` is Sync). The registration is a shared
+// - The read guard is Send and Sync (`RawMmapMut` is Send + Sync; the
+//   compile-time assertion `_ASSERT_GUARDS_SEND_SYNC` in mmap.rs fails
+//   the build otherwise). The registration is a shared
 //   reference to the `Sync` view registry plus an id.
 // - The pointer targets memory owned by the guarded mapping, which
 //   stays mapped while the guard is alive, wherever the guard lives.
@@ -151,7 +150,7 @@ impl<T> Deref for AtomicView<'_, T> {
 /// See [`AtomicView`] for lifetime / resize semantics.
 pub struct AtomicSliceView<'a, T> {
     _reg: AtomicReg<'a>,
-    _guard: RwLockReadGuard<'a, RawMmapMut>,
+    _guard: ReadGuard<'a, RawMmapMut>,
     ptr: *const T,
     len: usize,
     /// The mapping's pending-bytes counter, if tracked; see `Drop`.
@@ -189,7 +188,7 @@ impl<T> Deref for AtomicSliceView<'_, T> {
 
 /// The parts every atomic view holds: its registration, the read guard,
 /// and a pointer to the first element.
-pub(crate) type ViewParts<'a, T> = (AtomicReg<'a>, RwLockReadGuard<'a, RawMmapMut>, *const T);
+pub(crate) type ViewParts<'a, T> = (AtomicReg<'a>, ReadGuard<'a, RawMmapMut>, *const T);
 
 /// Validate a request for `count` consecutive `T` values at `offset`
 /// of the writable mapping behind `lock`, register it in `views`, and
@@ -202,7 +201,7 @@ pub(crate) type ViewParts<'a, T> = (AtomicReg<'a>, RwLockReadGuard<'a, RawMmapMu
 /// under the returned guard, so a concurrent `resize()` cannot
 /// invalidate the result.
 pub(crate) fn view_parts<'a, T: AtomicCell>(
-    lock: &'a RwLock<RawMmapMut>,
+    lock: &'a MapLock<RawMmapMut>,
     views: &'a ViewRegistry,
     offset: u64,
     count: usize,
@@ -219,7 +218,7 @@ pub(crate) fn view_parts<'a, T: AtomicCell>(
     let len = size.saturating_mul(count as u64);
     // Recursive so a thread that already holds a view or slice cannot
     // deadlock behind a queued writer.
-    let guard = lock.read_recursive();
+    let guard = lock.read();
     let total = guard.len() as u64;
     if offset.saturating_add(len) > total {
         return Err(MmapIoError::OutOfBounds { offset, len, total });
@@ -796,7 +795,7 @@ mod tests {
         }
 
         // Each thread takes its own short-lived view. Read guards
-        // stack (parking_lot's RwLock allows multiple readers), so
+        // stack (the map lock allows multiple readers), so
         // 4 concurrent fetch_add loops over the same atomic all
         // hold the lock at once without contention.
         let handles: Vec<_> = (0..4)
