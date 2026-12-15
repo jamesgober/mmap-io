@@ -19,44 +19,55 @@
 //!
 //! Disjoint ranges never conflict, so a header of atomic counters next
 //! to plain data keeps working. Copying reads (`read_into`, snapshots
-//! for iterator items, page touching) do not register: they hold the
-//! atomic set's read lock for the duration of the copy, so no atomic
-//! view can appear under them, and they read bytes covered by an
-//! existing atomic view with atomic loads of that view's element size.
+//! for iterator items, page touching) do not create views: while no
+//! atomic view is live they publish their range for the duration of the
+//! copy (an atomic view over it waits for the copy), and otherwise they
+//! hold the atomic set's read lock for the copy and read bytes covered by
+//! an atomic view with atomic loads of that view's element size.
 //!
 //! Without the `atomic` feature no atomic view can exist, and the
 //! registry compiles to nothing.
 //!
 //! # Protocol
 //!
-//! Plain views live in per-thread-ish shards (each a `Mutex<Slab>`);
-//! atomic views live in one `RwLock<AtomicSet>`, with their number
-//! mirrored in the `atomic_live` counter.
+//! Plain views and copies are published in lock-free slots
+//! (`view_slots.rs`); a plain view that finds no free slot goes to one
+//! of the overflow shards (each a `Mutex<Slab>`). Atomic views live in
+//! one `RwLock<AtomicSet>`, with their number mirrored in the slot
+//! table's count.
 //!
-//! - Plain registration inserts the range into its shard (under the
-//!   shard mutex), then loads `atomic_live`. If it is zero, the
+//! - Plain registration publishes the range in a slot, then loads the
+//!   count (a Dekker handshake, `SeqCst` on both sides; see
+//!   `view_slots.rs`), or inserts the range into its overflow shard
+//!   under the shard mutex and then loads the count. If it is zero, the
 //!   registration is done without touching the atomic set. Otherwise it
 //!   read-locks the atomic set and, on overlap, removes its entry again
 //!   and fails.
-//! - Atomic registration write-locks the atomic set, increments
-//!   `atomic_live`, then locks every shard in turn and scans it. On
-//!   overlap it decrements the counter and fails; otherwise it inserts
-//!   its entry before releasing the write lock.
+//! - Atomic registration write-locks the atomic set, increments the
+//!   count, then scans every slot (failing on an overlapping view,
+//!   waiting for an overlapping copy) and locks every shard in turn and
+//!   scans it. On overlap it decrements the count and fails; otherwise
+//!   it inserts its entry before releasing the write lock.
 //!
-//! Why a plain view P and an overlapping atomic view A can never both
-//! succeed: both lock P's shard mutex, so one of them gets it first.
-//! If P does, A's later lock of that mutex synchronizes with P's
+//! Why a plain view P in a shard and an overlapping atomic view A can
+//! never both succeed: both lock P's shard mutex, so one of them gets it
+//! first. If P does, A's later lock of that mutex synchronizes with P's
 //! unlock, so A's scan sees P's entry and A fails. If A does, A's
 //! unlock synchronizes with P's later lock, so A's increment
-//! happens-before P's load of `atomic_live`, which therefore reads a
+//! happens-before P's load of the count, which therefore reads a
 //! non-zero value (A's increment is only undone when A fails or its
 //! view is dropped). P then waits for the read lock of the atomic set,
 //! which A holds for writing until its entry is in place, and finds the
-//! entry. At most one side of a conflicting pair succeeds; occasionally
-//! both fail, which is a spurious `InvalidMode`, never an overlap.
+//! entry. For a P in a slot the handshake gives the same: P's check sees
+//! A's increment, or A's scan sees P's slot. At most one side of a
+//! conflicting pair succeeds; occasionally both fail, which is a
+//! spurious `InvalidMode`, never an overlap.
 //!
 //! Lock order: mapping lock, then the atomic set, then one plain shard.
-//! None of these locks is held while user code runs.
+//! None of these locks is held while user code runs. An atomic
+//! registration may wait for a published copy while it holds the atomic
+//! set's write lock; a copy in a slot holds no registry lock and runs no
+//! user code, so that wait always ends.
 
 #[cfg(feature = "atomic")]
 pub(crate) use imp::AtomicReg;
@@ -136,6 +147,7 @@ mod imp {
     use parking_lot::{Mutex, RwLock};
 
     use super::{plain_copy, touch_byte, Conflict};
+    use crate::view_slots::{Kind, SlotTable};
 
     /// Number of plain-view shards. Each thread registers its plain
     /// views in one shard, so concurrent readers rarely share a lock.
@@ -220,9 +232,10 @@ mod imp {
     #[derive(Default)]
     pub(crate) struct ViewRegistry {
         atomics: RwLock<AtomicSet>,
-        /// Number of entries in `atomics`; read without the lock by the
-        /// plain fast path.
-        atomic_live: AtomicUsize,
+        /// Lock-free slots for plain views and copies, and the count of
+        /// live atomic views (see `view_slots.rs`).
+        slots: SlotTable,
+        /// Plain views that found no free slot.
         plain: [Shard; SHARDS],
     }
 
@@ -238,19 +251,32 @@ mod imp {
             start: usize,
             end: usize,
         ) -> Result<PlainReg<'_>, Conflict> {
-            let shard = shard_index();
-            let slot = self.plain[shard].slab.lock().insert((start, end));
-            let reg = PlainReg {
-                registry: self,
-                shard,
-                slot,
+            let reg = if let Some((slot, no_atomics)) = self.slots.publish(start, end, Kind::View) {
+                let reg = PlainReg {
+                    registry: self,
+                    at: At::Slot(slot),
+                };
+                // See `view_slots.rs`: an atomic view that registers
+                // after this check finds the slot.
+                if no_atomics {
+                    return Ok(reg);
+                }
+                reg
+            } else {
+                let shard = shard_index();
+                let slot = self.plain[shard].slab.lock().insert((start, end));
+                let reg = PlainReg {
+                    registry: self,
+                    at: At::Shard { shard, slot },
+                };
+                // The insert above was published by the shard mutex; see
+                // "Protocol" in the module docs for why this load cannot
+                // miss an atomic registration that missed the insert.
+                if !self.slots.atomics_live_now() {
+                    return Ok(reg);
+                }
+                reg
             };
-            // The insert above was published by the shard mutex; see
-            // "Protocol" in the module docs for why this load cannot
-            // miss an atomic registration that missed the insert.
-            if self.atomic_live.load(Ordering::SeqCst) == 0 {
-                return Ok(reg);
-            }
             let atomics = self.atomics.read();
             if atomics
                 .entries
@@ -288,17 +314,20 @@ mod imp {
             {
                 return Err(Conflict::MixedSize);
             }
-            // Announce before scanning; see "Protocol" in the module
-            // docs. Plain views registered after this point either show
-            // up in the scan below or see the count and wait for the
-            // write lock.
-            self.atomic_live.fetch_add(1, Ordering::SeqCst);
+            // Announce, then scan the slots (waiting for overlapping
+            // copies) and the overflow shards; see "Protocol" in the
+            // module docs. Plain views registered after the announcement
+            // either show up in the scan or see the count and wait for
+            // the write lock.
+            if self.slots.announce_and_scan(start, end).is_err() {
+                return Err(Conflict::PlainLive);
+            }
             if self
                 .plain
                 .iter()
                 .any(|shard| shard.slab.lock().overlaps(start, end))
             {
-                self.atomic_live.fetch_sub(1, Ordering::SeqCst);
+                self.slots.retire();
                 return Err(Conflict::PlainLive);
             }
             let id = atomics.next_id;
@@ -330,6 +359,20 @@ mod imp {
         /// constructors register, at element-aligned offsets).
         pub(crate) unsafe fn copy_out(&self, base: *const u8, start: usize, dst: &mut [u8]) {
             let end = start + dst.len();
+            // Fast path: publish the copy; with no atomic view live, none
+            // can be created over these bytes until the slot is released
+            // (see `view_slots.rs`).
+            if let Some((slot, no_atomics)) = self.slots.publish(start, end, Kind::Copy) {
+                if no_atomics {
+                    // SAFETY: caller contract for the range and the read
+                    // guard; no atomic view covers any of it while the
+                    // slot is published.
+                    unsafe { plain_copy(base, start, end, start, dst) };
+                    self.slots.release(slot);
+                    return;
+                }
+                self.slots.release(slot);
+            }
             // Held for the whole copy: no atomic view can be created
             // over the bytes being copied plainly.
             let atomics = self.atomics.read();
@@ -382,8 +425,22 @@ mod imp {
             if len == 0 || page == 0 {
                 return;
             }
-            let atomics = self.atomics.read();
             let end = start + len;
+            if let Some((slot, no_atomics)) = self.slots.publish(start, end, Kind::Copy) {
+                if no_atomics {
+                    let mut off = start;
+                    while off < end {
+                        // SAFETY: caller contract; no atomic view covers
+                        // the range while the slot is published.
+                        unsafe { touch_byte(base, off) };
+                        off += page;
+                    }
+                    self.slots.release(slot);
+                    return;
+                }
+                self.slots.release(slot);
+            }
+            let atomics = self.atomics.read();
             let mut off = start;
             while off < end {
                 match atomics
@@ -461,19 +518,26 @@ mod imp {
         out
     }
 
+    /// Where a plain view is registered.
+    enum At {
+        /// A lock-free slot (`view_slots.rs`).
+        Slot(usize),
+        /// An overflow shard.
+        Shard { shard: usize, slot: usize },
+    }
+
     /// Registration of a live plain view; removes itself on drop.
     pub(crate) struct PlainReg<'a> {
         registry: &'a ViewRegistry,
-        shard: usize,
-        slot: usize,
+        at: At,
     }
 
     impl Drop for PlainReg<'_> {
         fn drop(&mut self) {
-            self.registry.plain[self.shard]
-                .slab
-                .lock()
-                .remove(self.slot);
+            match self.at {
+                At::Slot(slot) => self.registry.slots.release(slot),
+                At::Shard { shard, slot } => self.registry.plain[shard].slab.lock().remove(slot),
+            }
         }
     }
 
@@ -489,7 +553,7 @@ mod imp {
                 let mut atomics = self.registry.atomics.write();
                 if let Some(i) = atomics.entries.iter().position(|a| a.id == id) {
                     atomics.entries.swap_remove(i);
-                    self.registry.atomic_live.fetch_sub(1, Ordering::SeqCst);
+                    self.registry.slots.retire();
                 }
             }
         }
@@ -511,13 +575,13 @@ mod imp {
             );
             let a3 = r.register_atomic(0, 8, 8).expect("same size, same bytes");
             assert_eq!(r.register_atomic(0, 4, 4).err(), Some(Conflict::MixedSize));
-            assert_eq!(r.atomic_live.load(Ordering::SeqCst), 2);
+            assert_eq!(r.slots.atomic_count(), 2);
             drop((a, a3));
-            assert_eq!(r.atomic_live.load(Ordering::SeqCst), 0);
+            assert_eq!(r.slots.atomic_count(), 0);
             drop(p);
             let _a = r.register_atomic(0, 64, 4).expect("all views gone");
             let _e = r.register_atomic(10, 10, 8).expect("empty range");
-            assert_eq!(r.atomic_live.load(Ordering::SeqCst), 1);
+            assert_eq!(r.slots.atomic_count(), 1);
         }
 
         #[test]
