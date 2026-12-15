@@ -846,7 +846,7 @@ loom::thread_local! {
 /// home slot. Correctness does not depend on it: any free slot works.
 #[cfg(not(mmap_io_loom))]
 #[inline]
-fn thread_index() -> usize {
+pub(crate) fn thread_index() -> usize {
     use std::sync::atomic::AtomicUsize;
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     THREAD.with(|t| {
@@ -867,7 +867,7 @@ fn thread_index() -> usize {
 /// deterministically: it reported impossible stale reads until this.
 #[cfg(mmap_io_loom)]
 #[inline]
-fn thread_index() -> usize {
+pub(crate) fn thread_index() -> usize {
     0
 }
 

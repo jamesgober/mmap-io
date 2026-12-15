@@ -82,6 +82,8 @@ pub mod raw;
 mod registry;
 pub mod segment;
 pub mod utils;
+#[cfg(any(feature = "atomic", mmap_io_loom))]
+mod view_slots;
 mod views;
 
 /// Provides functions for flushing memory-mapped file changes to disk.
