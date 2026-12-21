@@ -254,7 +254,7 @@ mod imp {
             let reg = if let Some((slot, no_atomics)) = self.slots.publish(start, end, Kind::View) {
                 let reg = PlainReg {
                     registry: self,
-                    at: At::Slot(slot),
+                    at: At::slot(slot),
                 };
                 // See `view_slots.rs`: an atomic view that registers
                 // after this check finds the slot.
@@ -267,7 +267,7 @@ mod imp {
                 let slot = self.plain[shard].slab.lock().insert((start, end));
                 let reg = PlainReg {
                     registry: self,
-                    at: At::Shard { shard, slot },
+                    at: At::shard(shard, slot),
                 };
                 // The insert above was published by the shard mutex; see
                 // "Protocol" in the module docs for why this load cannot
@@ -518,12 +518,22 @@ mod imp {
         out
     }
 
-    /// Where a plain view is registered.
-    enum At {
-        /// A lock-free slot (`view_slots.rs`).
-        Slot(usize),
-        /// An overflow shard.
-        Shard { shard: usize, slot: usize },
+    /// Where a plain view is registered, in one word so that a
+    /// `MappedSlice` stays small: a lock-free slot (`view_slots.rs`) as
+    /// `slot << 1`, or an overflow shard's slab entry as
+    /// `(slot * SHARDS + shard) << 1 | 1`.
+    #[derive(Clone, Copy)]
+    struct At(usize);
+
+    impl At {
+        #[inline]
+        fn slot(slot: usize) -> Self {
+            Self(slot << 1)
+        }
+        #[inline]
+        fn shard(shard: usize, slot: usize) -> Self {
+            Self((slot * SHARDS + shard) << 1 | 1)
+        }
     }
 
     /// Registration of a live plain view; removes itself on drop.
@@ -533,11 +543,26 @@ mod imp {
     }
 
     impl Drop for PlainReg<'_> {
+        #[inline]
         fn drop(&mut self) {
-            match self.at {
-                At::Slot(slot) => self.registry.slots.release(slot),
-                At::Shard { shard, slot } => self.registry.plain[shard].slab.lock().remove(slot),
+            let At(at) = self.at;
+            if at & 1 == 0 {
+                self.registry.slots.release(at >> 1);
+            } else {
+                self.registry.remove_from_shard(at >> 1);
             }
+        }
+    }
+
+    impl ViewRegistry {
+        /// The overflow path of `PlainReg::drop`, kept out of callers.
+        #[cold]
+        #[inline(never)]
+        fn remove_from_shard(&self, entry: usize) {
+            self.plain[entry % SHARDS]
+                .slab
+                .lock()
+                .remove(entry / SHARDS);
         }
     }
 
@@ -591,6 +616,32 @@ mod imp {
             assert!(r.register_plain(0, 8).is_err());
             drop(a);
             r.register_atomic(0, 8, 8).expect("no stale plain entry");
+        }
+
+        #[test]
+        fn views_past_the_slots_overflow_to_shards_and_are_removed() {
+            let r = ViewRegistry::new();
+            let regs: Vec<_> = (0..100)
+                .map(|i| r.register_plain(i * 8, i * 8 + 8).expect("plain"))
+                .collect();
+            let in_shards: usize = r
+                .plain
+                .iter()
+                .map(|s| s.slab.lock().entries.iter().flatten().count())
+                .sum();
+            assert!(
+                in_shards > 90,
+                "100 live views overflow the probed slots: {in_shards}"
+            );
+            for i in [0, 50, 99] {
+                assert!(
+                    r.register_atomic(i * 8, i * 8 + 8, 8).is_err(),
+                    "view {i} is live"
+                );
+            }
+            drop(regs);
+            r.register_atomic(0, 800, 8)
+                .expect("every view, in a slot or a shard, removed itself");
         }
 
         #[test]
