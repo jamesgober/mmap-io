@@ -195,6 +195,44 @@ fn claim_file(file: &File, access: Access, checked: bool) -> Result<(Claim, u64)
     }
 }
 
+/// Claim a file this call has just created exclusively at `path`.
+///
+/// Other threads can open the file from the moment it exists, so the
+/// claim can be refused, or another mapping can have filled the file and
+/// gone again (the returned length is then not 0). Either way the file is
+/// not this call's to remove any more. It is removed only if the claim
+/// failed because the OS could not identify the file.
+fn claim_created(file: File, path: &Path, checked: bool) -> Result<(File, Claim, u64)> {
+    match claim_file(&file, Access::Write, checked) {
+        Ok((claim, len)) => Ok((file, claim, len)),
+        Err(e) => {
+            // Closed before removing: Windows cannot delete an open file.
+            drop(file);
+            if !matches!(e, MmapIoError::InvalidMode(_)) {
+                let _ = std::fs::remove_file(path);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Open the existing file at `path` read-write after an exclusive create
+/// said that something is there. If there is no file after all, `path` is
+/// a symlink to a missing one (or the file was removed a moment ago):
+/// create it through the link, as a plain create does. `O_CREAT` is kept
+/// for that case because Linux can refuse it on another user's existing
+/// file (`fs.protected_regular`).
+fn open_present(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    match opts.open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            opts.create(true).truncate(false).open(path)
+        }
+        opened => opened,
+    }
+}
+
 /// `Io` with `ErrorKind::InvalidInput`: a file or argument the call
 /// cannot work with (an empty file on a writable path, a missing size).
 fn invalid_input(msg: &'static str) -> MmapIoError {
@@ -222,8 +260,9 @@ struct NewFile {
     // (see `Inner::claim`).
     claim: Claim,
     file: File,
-    /// Whether this call created the file (rather than truncating an
-    /// existing one), so a later failure can remove it again.
+    /// Whether this call created the file and nobody else has used it
+    /// since (rather than truncating an existing one), so a later failure
+    /// can remove it again.
     created: bool,
 }
 
@@ -232,40 +271,43 @@ impl NewFile {
     /// bytes, reserving the disk space unless `sparse`.
     ///
     /// The file is created exclusively first, so a failure never
-    /// removes a file this call did not create. An existing file is
+    /// removes a file this call did not create, or one that another
+    /// mapping took over meanwhile. An existing file is
     /// registered before it is truncated: with `checked`, a file another
     /// `MemoryMappedFile` maps is refused and left untouched.
     fn create_truncated(path: &Path, size: u64, sparse: bool, checked: bool) -> Result<Self> {
-        let (file, created) = match OpenOptions::new()
+        let new = match OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(path)
         {
-            Ok(file) => (file, true),
+            Ok(file) => {
+                let (file, claim, len) = claim_created(file, path, checked)?;
+                NewFile {
+                    file,
+                    claim,
+                    created: len == 0,
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                (OpenOptions::new().read(true).write(true).open(path)?, false)
+                let file = open_present(path)?;
+                let (claim, _) = claim_file(&file, Access::Write, checked)?;
+                NewFile {
+                    file,
+                    claim,
+                    created: false,
+                }
             }
             Err(e) => return Err(e.into()),
         };
-        let claim = match claim_file(&file, Access::Write, checked) {
-            Ok((claim, _)) => claim,
-            Err(e) => {
-                if created {
-                    drop(file);
-                    let _ = std::fs::remove_file(path);
-                }
-                return Err(e);
-            }
-        };
-        let new = NewFile {
-            file,
-            claim,
-            created,
-        };
         // A file this call created is empty already; an existing one is
         // truncated first so the new length reads as zeros.
-        let truncated = if created { Ok(()) } else { new.file.set_len(0) };
+        let truncated = if new.created {
+            Ok(())
+        } else {
+            new.file.set_len(0)
+        };
         let sized = truncated.and_then(|()| extend_file(&new.file, 0, size, sparse));
         match sized {
             Ok(()) => Ok(new),
@@ -3302,21 +3344,27 @@ impl MemoryMappedFileBuilder {
             .create_new(true)
             .open(&self.path)?;
         let path = self.path.clone();
-        // A file this call just created exclusively cannot be mapped by
-        // anyone else yet, so the claim cannot conflict.
-        let result =
-            claim_file(&file, Access::Write, self.checked()).and_then(
-                |(claim, _)| match extend_file(&file, 0, size, self.sparse) {
-                    Ok(()) => self.finish_rw(file, size, claim),
-                    Err(e) => {
-                        drop(file);
-                        Err(e.into())
-                    }
-                },
-            );
+        let (file, claim, len) = claim_created(file, &path, self.checked())?;
+        if len != 0 {
+            // Another mapping opened the new file, filled it and is gone
+            // again. That call was the one to create it.
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+        }
+        let result = match extend_file(&file, 0, size, self.sparse) {
+            Ok(()) => self.finish_rw(file, size, claim),
+            Err(e) => {
+                // Released while the file is still open (see
+                // `Inner::claim`), and the file closed before the
+                // removal below.
+                drop(claim);
+                drop(file);
+                Err(e.into())
+            }
+        };
         if result.is_err() {
-            // We created the file exclusively a moment ago and it holds
-            // no data: remove it rather than leave a stray file. The
+            // We created the file exclusively a moment ago, and it was
+            // still empty when we claimed it: remove it rather than leave
+            // a stray file. The
             // handle is closed by now (Windows cannot delete open files).
             let _ = std::fs::remove_file(path);
         }
@@ -3510,58 +3558,50 @@ fn open_or_create_rw_file(
     sparse: bool,
     checked: bool,
 ) -> Result<(File, u64, Claim)> {
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true);
-    // Two passes cover the race where another process creates the
-    // file between our failed open and our exclusive create.
-    for _ in 0..2 {
-        match opts.open(path) {
-            Ok(file) => {
-                let (claim, len) = claim_file(&file, Access::Write, checked)?;
-                if len > 0 {
-                    return Ok((file, len, claim));
+    let existing = |file: File| -> Result<(File, Claim, u64)> {
+        let (claim, len) = claim_file(&file, Access::Write, checked)?;
+        Ok((file, claim, len))
+    };
+    let mut created = false;
+    let (file, claim, len) = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => existing(file)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Checked before anything is created.
+            validated_create_size(size)?;
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(file) => {
+                    created = true;
+                    claim_created(file, path, checked)?
                 }
-                let size = validated_create_size(size)?;
-                extend_file(&file, 0, size, sparse)?;
-                return Ok((file, size, claim));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let size = validated_create_size(size)?;
-                match OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .open(path)
-                {
-                    Ok(file) => {
-                        let claimed =
-                            claim_file(&file, Access::Write, checked).and_then(|(claim, _)| {
-                                extend_file(&file, 0, size, sparse)
-                                    .map(|()| claim)
-                                    .map_err(MmapIoError::from)
-                            });
-                        return match claimed {
-                            Ok(claim) => Ok((file, size, claim)),
-                            Err(e) => {
-                                // Created exclusively a moment ago and
-                                // still empty: remove it again.
-                                drop(file);
-                                let _ = std::fs::remove_file(path);
-                                Err(e)
-                            }
-                        };
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => return Err(e.into()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    existing(open_present(path)?)?
                 }
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => return Err(e.into()),
         }
+        Err(e) => return Err(e.into()),
+    };
+    // Also for a file this call created: another mapping can have filled
+    // it before the claim.
+    if len > 0 {
+        return Ok((file, len, claim));
     }
-    // Created and deleted again by someone else twice in a row.
-    Err(MmapIoError::Io(std::io::Error::other(
-        "file was concurrently created and removed",
-    )))
+    let size = validated_create_size(size)?;
+    if let Err(e) = extend_file(&file, 0, size, sparse) {
+        // Released while the file is still open (see `Inner::claim`).
+        drop(claim);
+        drop(file);
+        if created {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(e.into());
+    }
+    Ok((file, size, claim))
 }
 
 /// Attach an `EveryMillis(ms)` background flusher to `mmap_file`.
@@ -4229,6 +4269,138 @@ pub(crate) mod race_probe {
             drop(slot);
             std::thread::sleep(pause);
         }
+    }
+}
+
+/// Creating calls that race with another mapping of the path. The hook
+/// runs between creating the file and claiming it, the window in which
+/// another thread can open, claim and use the new file.
+#[cfg(test)]
+mod create_race_tests {
+    use std::cell::RefCell;
+    use std::path::Path;
+    use std::rc::Rc;
+
+    use super::MemoryMappedFile;
+    use crate::errors::{MmapIoError, Result};
+    use crate::registry::race_probe::set_before_register;
+
+    type Create = fn(&Path) -> Result<MemoryMappedFile>;
+
+    const CREATES: [(&str, Create); 4] = [
+        ("create_rw", |p| MemoryMappedFile::create_rw(p, 4096)),
+        ("open_or_create", |p| {
+            MemoryMappedFile::open_or_create(p, 4096)
+        }),
+        ("builder create", |p| {
+            MemoryMappedFile::builder(p).size(4096).create()
+        }),
+        ("create_new", |p| {
+            MemoryMappedFile::builder(p).size(4096).create_new()
+        }),
+    ];
+
+    /// The other thread wins and keeps its mapping: the loser is refused
+    /// and must leave the winner's file alone. Up to 1.3.0 it removed it,
+    /// and everything written through the winner's mapping was lost.
+    #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+    #[test]
+    fn losing_a_create_race_does_not_delete_the_winners_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, create) in CREATES {
+            let path = dir.path().join(name);
+            let winner = Rc::new(RefCell::new(None));
+            let (slot, other) = (Rc::clone(&winner), path.clone());
+            set_before_register(move || {
+                let m = MemoryMappedFile::open_or_create(&other, 8192).expect("winner");
+                *slot.borrow_mut() = Some(m);
+            });
+            let lost = create(&path);
+            assert!(
+                matches!(lost, Err(MmapIoError::InvalidMode(_))),
+                "{name}: {lost:?}"
+            );
+            let winner = winner.borrow_mut().take().expect("hook ran");
+            winner.update_region(0, b"kept").expect("write");
+            winner.flush().expect("flush");
+            drop(winner);
+            let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((bytes.len(), &bytes[..4]), (8192, &b"kept"[..]), "{name}");
+        }
+    }
+
+    /// The other thread fills the new file and is gone again before the
+    /// claim: each call must treat the file as the existing one it now is.
+    #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+    #[test]
+    fn a_new_file_filled_before_the_claim_is_an_existing_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, create) in CREATES {
+            let path = dir.path().join(name);
+            let other = path.clone();
+            set_before_register(move || {
+                let m = MemoryMappedFile::open_or_create(&other, 8192).expect("other");
+                m.update_region(0, b"data").expect("write");
+            });
+            let result = create(&path);
+            match name {
+                // Never truncates: opens it as it is.
+                "open_or_create" => {
+                    let m = result.expect(name);
+                    assert_eq!(m.len(), 8192, "{name}");
+                    assert_eq!(&*m.as_slice(0, 4).expect("read"), b"data");
+                }
+                // Refuses a file that exists, and leaves it alone.
+                "create_new" => {
+                    assert!(
+                        matches!(&result, Err(MmapIoError::Io(e))
+                            if e.kind() == std::io::ErrorKind::AlreadyExists),
+                        "{name}: {result:?}"
+                    );
+                    let bytes = std::fs::read(&path).expect("still there");
+                    assert_eq!((bytes.len(), &bytes[..4]), (8192, &b"data"[..]));
+                }
+                // Truncate, so the file reads as zeros.
+                _ => {
+                    let m = result.expect(name);
+                    assert_eq!(m.len(), 4096, "{name}");
+                    assert_eq!(&*m.as_slice(0, 4).expect("read"), &[0u8; 4], "{name}");
+                }
+            }
+        }
+    }
+
+    /// A symlink to a missing file: the target is created, as
+    /// `File::create` does. `create_new` refuses the link itself.
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+    #[test]
+    fn a_dangling_symlink_creates_its_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, create) in CREATES {
+            let target = dir.path().join(format!("{name}.target"));
+            let link = dir.path().join(name);
+            std::os::unix::fs::symlink(&target, &link).expect("symlink");
+            let result = create(&link);
+            if name == "create_new" {
+                assert!(
+                    matches!(&result, Err(MmapIoError::Io(e))
+                        if e.kind() == std::io::ErrorKind::AlreadyExists),
+                    "{name}: {result:?}"
+                );
+                assert!(!target.exists());
+                continue;
+            }
+            assert_eq!(result.expect(name).len(), 4096, "{name}");
+            assert_eq!(std::fs::metadata(&target).expect(name).len(), 4096);
+        }
+        let src = dir.path().join("src");
+        std::fs::write(&src, b"copied").expect("src");
+        let (target, link) = (dir.path().join("copy.target"), dir.path().join("copy"));
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        #[allow(deprecated)]
+        crate::copy_mmap(&src, &link).expect("copy_mmap");
+        assert_eq!(std::fs::read(&target).expect("target"), b"copied");
     }
 }
 
