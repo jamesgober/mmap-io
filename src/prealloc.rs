@@ -9,7 +9,8 @@
 //! `resize`.
 //!
 //! - Linux and Android: `fallocate(fd, 0, offset, len)`.
-//! - macOS and iOS: `fcntl(F_PREALLOCATE)`.
+//! - macOS and iOS: `fcntl(F_PREALLOCATE)`, before `set_len` (see
+//!   [`RESERVE_BEFORE_SET_LEN`]).
 //! - Windows: nothing to do. NTFS allocates clusters for the whole
 //!   length when `SetEndOfFile` extends a file that is not marked
 //!   sparse, so a full disk already fails `set_len`.
@@ -22,8 +23,19 @@
 use std::fs::File;
 use std::io;
 
-/// Reserve disk blocks for `[offset, offset + len)` of `file`. Callers
-/// extend the file with `set_len` first and then reserve the new range.
+/// Whether [`reserve`] has to run before `set_len` extends the file
+/// (macOS and iOS) or after it.
+///
+/// `F_PREALLOCATE` adds blocks behind the end of the file, and a later
+/// `ftruncate` that extends the file takes them in. The other way round
+/// they stay behind the new end: the file's own pages have no blocks,
+/// and on APFS a write to them still fails when the volume is full.
+/// `tests/macos_full_disk.rs` checks this on a full volume.
+pub(crate) const RESERVE_BEFORE_SET_LEN: bool = cfg!(any(target_os = "macos", target_os = "ios"));
+
+/// Reserve disk blocks for `[offset, offset + len)` of `file`, the range
+/// a caller is extending it by. [`RESERVE_BEFORE_SET_LEN`] says whether
+/// that happens before or after the `set_len`.
 ///
 /// Returns `Ok(true)` if the space is reserved, `Ok(false)` if this file
 /// system or platform cannot reserve space (the range stays sparse).
@@ -76,9 +88,8 @@ pub(crate) fn reserve(file: &File, offset: u64, len: u64) -> io::Result<bool> {
 }
 
 /// See the Linux version. On Apple platforms `F_PREALLOCATE` reserves
-/// `len` bytes past the physical end of the file (its last allocated
-/// block), which a sparse `set_len` does not move, so `offset` is not
-/// needed.
+/// `len` bytes behind the end of the file, so the file must still have
+/// its old length, `offset`, which is not passed on.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) fn reserve(file: &File, offset: u64, len: u64) -> io::Result<bool> {
     use std::os::unix::io::AsRawFd;
