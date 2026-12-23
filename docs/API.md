@@ -184,7 +184,7 @@ By default, the following features are enabled:
 > Add the following to your Cargo.toml file:
 ```toml
 [dependencies]
-mmap-io = { version = "1.3" }
+mmap-io = { version = "1.4" }
 ```
 
 > Or install using Cargo:
@@ -200,7 +200,7 @@ Enable additional features by using the pre-defined [features flags](#features) 
 > ##### Manual Install with Features:
 ```toml
 [dependencies]
-mmap-io = { version = "1.3", features = ["cow", "locking"] }
+mmap-io = { version = "1.4", features = ["cow", "locking"] }
 ```
 > ##### Cargo Install with Features:
 ```bash
@@ -215,7 +215,7 @@ If you're building for minimal environments or want total control over feature f
 > ##### Manual Install without Default Features:
 ```toml
 [dependencies]
-mmap-io = { version = "1.3", default-features = false, features = ["locking"] }
+mmap-io = { version = "1.4", default-features = false, features = ["locking"] }
 ```
 
 > ##### Cargo Install without Default Features:
@@ -2756,6 +2756,7 @@ for handle in handles {
 <br><br>
 
 ## Version History
+- **1.4.0**: Fixes from a second full audit: an open that races with a resize no longer maps past the end of the file (1.3.0), a lost create race no longer deletes the file, `flush()` reports a full volume on macOS, and more; concurrent reads of one read-write mapping scale with threads. No API changes.
 - **1.3.0**: A failed flush stays failed: every later flush of the mapping returns `FlushFailed` until `clear_flush_error()`. `copy_mmap` refuses a mapped destination. Read-only accessors are inlined, an open asks for the file's metadata once, `update_region` does one atomic update fewer. Deprecated for 2.0: `current_len`, `TouchHint::Lazy`, `FlushPolicy::Manual`, `copy_mmap`, `delete_mmap`. Licensed under MIT OR Apache-2.0. No API removed.
 - **1.2.0**: Soundness: a process-wide registry of mappings by file identity refuses a second mapping, `write_mmap`, `create_mmap`, `create_rw` truncation or shrinking `resize` that could change or truncate bytes behind another mapping's borrows (`InvalidMode` / `ResizeFailed`); `MemoryMappedFileBuilder::allow_aliasing` (`unsafe`) opts out. Disk space is reserved on create and grow (`fallocate` / `F_PREALLOCATE`), so a full disk is an error instead of `SIGBUS`; `MemoryMappedFileBuilder::sparse` opts out. `unmap()` no longer fails spuriously under `EveryMillis`, and dropping the last handle joins the flusher. `flush()` no longer holds the lock during the device flush on Linux and Windows. An empty file on a writable path and a missing builder size are `Io(InvalidInput)` (were `ResizeFailed`). Docs: Windows files are not sparse; iterators register each item only. No API removed.
 - **1.1.0**: memmap2 replaced by the in-house `mmap_io::raw` layer (plus `populate`, `huge`, `advise`, `lock`, `make_read_only` / `make_mut`). Soundness: run-time exclusion of atomic and plain views of the same bytes; iterator items, stale-length validation, resize truncation, `Send` impls. New: `try_as_slice` / `try_as_slice_mut` / `try_update_region` (also on `AnonymousMmap`), opt-in writable `CopyOnWrite` (`open_cow_writable`, builder `cow_writable`, `is_cow_writable`; default COW unchanged from 1.0), `schedule_flush` / `schedule_flush_range`, atomic views and `with_huge_pages` / `is_hugepage_backed` on `AnonymousMmap`, `BufRead` for `MmapReader`, builder `create_new`, `FnMut` watch callbacks. `flush()` always flushes durably. No API breaks vs 1.0.0.

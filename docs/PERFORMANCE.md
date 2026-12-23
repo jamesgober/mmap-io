@@ -100,7 +100,7 @@ The time is the storage round-trip, not the byte count: the kernel flushes whole
 
 ## Cost of the atomic / plain view check (1.1)
 
-This section measures 1.1 to 1.3. After 1.3.0 the registry's locks were replaced by lock-free slots; see the CHANGELOG for the new numbers.
+This section measures 1.1 to 1.3. In 1.4.0 the registry's locks were replaced by lock-free slots; see the CHANGELOG for the new numbers.
 
 Since 1.1 a plain view (`MappedSlice` from `as_slice`, an iterator item) and an atomic view of the same bytes cannot coexist (see `docs/SAFETY.md`, category 9). With the `atomic` feature enabled, every plain view of a `ReadWrite` / writable `CopyOnWrite` mapping registers its byte range for its lifetime, and copying reads (`read_into`) hold the registry's read lock during the copy. Without the `atomic` feature the check compiles to nothing. `ReadOnly` and default (read-only) `CopyOnWrite` mappings are never affected.
 
