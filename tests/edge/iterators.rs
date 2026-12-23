@@ -312,3 +312,24 @@ fn chunk_items_can_be_sent_to_other_threads() {
     let expect: u64 = data.iter().map(|&b| u64::from(b)).sum();
     assert_eq!(sums.iter().sum::<u64>(), expect);
 }
+
+/// A chunk the closure wrote before it panicked is written all the same,
+/// so it must count as pending: up to 1.3.0 it did not, and `EveryMillis`
+/// (which flushes only when something is pending) never wrote it out.
+#[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+#[test]
+fn chunks_mut_counts_what_a_panicking_closure_wrote() {
+    let (_p, m, _) = rw(4096, 11);
+    m.flush().unwrap();
+    assert_eq!(m.pending_bytes(), 0);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        m.chunks_mut(1024).for_each_mut(|offset, chunk| {
+            chunk.fill(1);
+            assert!(offset < 1024, "the second chunk panics");
+            Ok(())
+        })
+    }));
+    assert!(caught.is_err());
+    assert_eq!(&*m.as_slice(1024, 4).unwrap(), &[1u8; 4]);
+    assert_eq!(m.pending_bytes(), 2048);
+}

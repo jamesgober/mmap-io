@@ -291,6 +291,21 @@ impl<'a> Iterator for PageIteratorOwned<'a> {
 
 impl<'a> ExactSizeIterator for PageIteratorOwned<'a> {}
 
+/// Counts the bytes handed to a `chunks_mut` closure as written when it
+/// is dropped, so also when the closure panics. Every one of them may
+/// have been written (not counted on copy-on-write mappings, which are
+/// never flushed).
+struct HandedOut<'a> {
+    mmap: &'a MemoryMappedFile,
+    bytes: usize,
+}
+
+impl Drop for HandedOut<'_> {
+    fn drop(&mut self) {
+        self.mmap.record_write(self.bytes as u64);
+    }
+}
+
 /// Mutable chunk iterator: callback-based because Rust's borrow
 /// checker does not allow yielding multiple mutable references from
 /// one iterator. The iterator acquires the underlying RW write lock
@@ -330,21 +345,20 @@ impl<'a> ChunkIteratorMut<'a> {
         }
         let mut guard = lock.write();
         let total = guard.len();
-        let mut offset = 0usize;
-        let mut result = Ok(());
-        while offset < total {
+        // Dropped before `guard`, on a panic in `f` too.
+        let mut handed_out = HandedOut {
+            mmap: self.mmap,
+            bytes: 0,
+        };
+        while handed_out.bytes < total {
+            let offset = handed_out.bytes;
             let end = offset + (total - offset).min(self.chunk_size);
-            let r = f(offset as u64, &mut guard[offset..end]);
-            offset = end;
-            if let Err(e) = r {
-                result = Err(e);
-                break;
+            handed_out.bytes = end;
+            if let Err(e) = f(offset as u64, &mut guard[offset..end]) {
+                return Ok(Err(e));
             }
         }
-        // Every byte handed to `f` may have been written (not counted
-        // on copy-on-write mappings, which are never flushed).
-        self.mmap.record_write(offset as u64);
-        Ok(result)
+        Ok(Ok(()))
     }
 
     /// Process each chunk under a single held write guard. The
