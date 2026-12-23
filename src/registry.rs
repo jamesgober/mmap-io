@@ -215,6 +215,8 @@ impl Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
+        #[cfg(test)]
+        race_probe::before_release();
         let mut table = table();
         if self.access == Access::Write {
             WRITE_RELEASES.fetch_add(1, Ordering::Release);
@@ -365,9 +367,8 @@ fn file_id(file: &File) -> io::Result<Option<FileId>> {
     }))
 }
 
-/// Test-only: run a closure on this thread between reading a file's
-/// length and registering the claim, a window too narrow to hit by
-/// chance.
+/// Test-only: run a closure on this thread at a point too narrow to hit
+/// by chance.
 #[cfg(test)]
 pub(crate) mod race_probe {
     use std::cell::RefCell;
@@ -376,9 +377,25 @@ pub(crate) mod race_probe {
 
     thread_local! {
         static BEFORE_REGISTER: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static BEFORE_RELEASE: RefCell<Option<Hook>> = const { RefCell::new(None) };
     }
 
-    /// Run `hook` once, in this thread's next claim.
+    /// Run `hook` once, when this thread next releases a claim, before
+    /// the claim is gone.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn set_before_release(hook: impl FnOnce() + 'static) {
+        BEFORE_RELEASE.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn before_release() {
+        let hook = BEFORE_RELEASE.with(|h| h.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Run `hook` once, in this thread's next claim, between reading the
+    /// file's length and registering the claim.
     pub(crate) fn set_before_register(hook: impl FnOnce() + 'static) {
         BEFORE_REGISTER.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
     }
@@ -421,6 +438,29 @@ mod length_race_tests {
                 Err(MmapIoError::OutOfBounds { .. })
             ));
         }
+    }
+
+    /// Once a claim is released another thread may create or shrink a
+    /// mapping of the file, and Windows refuses to truncate a file that
+    /// has a mapped view: the view must be gone by then.
+    #[cfg(windows)]
+    #[test]
+    fn a_dropped_mapping_is_unmapped_before_its_claim_is_released() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("order.bin");
+        let map = MemoryMappedFile::create_rw(&path, 8192).expect("create");
+        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = std::rc::Rc::clone(&ran);
+        super::race_probe::set_before_release(move || {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("open");
+            file.set_len(1).expect("the view is still mapped");
+            flag.set(true);
+        });
+        drop(map);
+        assert!(ran.get());
     }
 
     /// 1.3.0 took the file for empty and "extended" it to 4096 bytes,

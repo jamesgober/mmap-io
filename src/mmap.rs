@@ -80,14 +80,18 @@ pub enum MmapMode {
 
 #[doc(hidden)]
 pub struct Inner {
+    // Fields are dropped in this order: mapping, claim, file.
+    //
+    // The mapping itself. We use an enum to hold either RO or RW mapping.
+    // Unmapped before the claim is released: once it is, another thread
+    // may truncate the file, which Windows refuses while a view exists.
+    pub(crate) map: MapVariant,
     // Registration of this mapping in the process-wide registry (see
-    // `crate::registry`). Declared first, so it is released while the
-    // file is still open: the registry keys on the file's identity
-    // (device and inode), and once the last descriptor and mapping of an
-    // unlinked file are gone the OS may give the same inode number to a
-    // new file, which a still-registered claim would then block. Nothing
-    // can borrow the mapping any more when `Inner` is dropped, so
-    // releasing the claim before the mapping is unmapped is safe.
+    // `crate::registry`). Released while the file is still open: the
+    // registry keys on the file's identity (device and inode), and once
+    // the last descriptor and mapping of an unlinked file are gone the OS
+    // may give the same inode number to a new file, which a
+    // still-registered claim would then block.
     pub(crate) claim: Claim,
     pub(crate) path: PathBuf,
     pub(crate) file: File,
@@ -97,8 +101,6 @@ pub struct Inner {
     // memory validate against the length of the mapping they hold a
     // guard on, never against this value.
     pub(crate) cached_len: AtomicU64,
-    // The mapping itself. We use an enum to hold either RO or RW mapping.
-    pub(crate) map: MapVariant,
     // Flush policy and accounting (RW only). `written_since_last_flush`
     // counts bytes written through every write path since the last
     // successful full flush; `writes_since_last_flush` counts
