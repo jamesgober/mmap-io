@@ -461,7 +461,9 @@ pub(crate) unsafe fn advise(
 
 /// Lock (`lock == true`) or unlock `count` bytes at `addr` in the
 /// working set (`VirtualLock` / `VirtualUnlock`). Unlocking pages that
-/// are not locked (`ERROR_NOT_LOCKED`) is treated as success.
+/// are not locked succeeds, as `munlock` does: `VirtualUnlock` refuses
+/// the whole range (`ERROR_NOT_LOCKED`) if one page of it is not locked,
+/// so the range is then unlocked page by page.
 ///
 /// # Safety
 ///
@@ -474,26 +476,39 @@ pub(crate) unsafe fn lock(addr: *mut u8, count: usize, lock: bool) -> io::Result
         fn VirtualUnlock(address: *const c_void, size: usize) -> Bool;
     }
     const ERROR_NOT_LOCKED: i32 = 158;
-    let addr = addr.cast::<c_void>().cast_const();
-    // SAFETY: the range is non-empty and inside one live view (caller
-    // contract), as VirtualLock / VirtualUnlock require. Neither call
-    // reads or writes the bytes; they only change working-set pinning.
-    let ok = unsafe {
-        if lock {
-            VirtualLock(addr, count)
+    let call = |addr: *mut u8, count: usize| {
+        let addr = addr.cast::<c_void>().cast_const();
+        // SAFETY: the range is non-empty and inside one live view (caller
+        // contract; the single pages below are parts of it), as
+        // VirtualLock / VirtualUnlock require. Neither call reads or
+        // writes the bytes; they only change working-set pinning.
+        let ok = unsafe {
+            if lock {
+                VirtualLock(addr, count)
+            } else {
+                VirtualUnlock(addr, count)
+            }
+        };
+        if ok != 0 {
+            Ok(())
         } else {
-            VirtualUnlock(addr, count)
+            Err(io::Error::last_os_error())
         }
     };
-    if ok != 0 {
-        return Ok(());
+    let not_locked = |e: &io::Error| !lock && e.raw_os_error() == Some(ERROR_NOT_LOCKED);
+    match call(addr, count) {
+        Err(e) if not_locked(&e) => {}
+        done => return done,
     }
-    let err = io::Error::last_os_error();
-    if !lock && err.raw_os_error() == Some(ERROR_NOT_LOCKED) {
-        Ok(())
-    } else {
-        Err(err)
+    let page = page_size()?;
+    // `count > 0`; the last page may be covered only in part.
+    for start in (0..count).step_by(page) {
+        match call(addr.wrapping_add(start), page.min(count - start)) {
+            Err(e) if !not_locked(&e) => return Err(e),
+            _ => {}
+        }
     }
+    Ok(())
 }
 
 /// Release a view. Errors are ignored: this runs from `Drop`, and
