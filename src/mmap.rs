@@ -29,7 +29,8 @@ use crate::raw::{RawMmap, RawMmapMut, RawMmapOptions};
 
 use crate::flush::FlushPolicy;
 
-use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use crate::map_lock::{MapLock, ReadGuard, WriteGuard};
+use parking_lot::RwLock;
 
 use crate::errors::{MmapIoError, Result};
 use crate::registry::{Access, Acquired, Claim};
@@ -79,14 +80,18 @@ pub enum MmapMode {
 
 #[doc(hidden)]
 pub struct Inner {
+    // Fields are dropped in this order: mapping, claim, file.
+    //
+    // The mapping itself. We use an enum to hold either RO or RW mapping.
+    // Unmapped before the claim is released: once it is, another thread
+    // may truncate the file, which Windows refuses while a view exists.
+    pub(crate) map: MapVariant,
     // Registration of this mapping in the process-wide registry (see
-    // `crate::registry`). Declared first, so it is released while the
-    // file is still open: the registry keys on the file's identity
-    // (device and inode), and once the last descriptor and mapping of an
-    // unlinked file are gone the OS may give the same inode number to a
-    // new file, which a still-registered claim would then block. Nothing
-    // can borrow the mapping any more when `Inner` is dropped, so
-    // releasing the claim before the mapping is unmapped is safe.
+    // `crate::registry`). Released while the file is still open: the
+    // registry keys on the file's identity (device and inode), and once
+    // the last descriptor and mapping of an unlinked file are gone the OS
+    // may give the same inode number to a new file, which a
+    // still-registered claim would then block.
     pub(crate) claim: Claim,
     pub(crate) path: PathBuf,
     pub(crate) file: File,
@@ -96,8 +101,6 @@ pub struct Inner {
     // memory validate against the length of the mapping they hold a
     // guard on, never against this value.
     pub(crate) cached_len: AtomicU64,
-    // The mapping itself. We use an enum to hold either RO or RW mapping.
-    pub(crate) map: MapVariant,
     // Flush policy and accounting (RW only). `written_since_last_flush`
     // counts bytes written through every write path since the last
     // successful full flush; `writes_since_last_flush` counts
@@ -108,6 +111,23 @@ pub struct Inner {
     pub(crate) flush_policy: FlushPolicy,
     pub(crate) written_since_last_flush: AtomicU64,
     pub(crate) writes_since_last_flush: AtomicU64,
+    // The first durable flush that failed and has not been cleared with
+    // `clear_flush_error`. While set, every flush returns it instead of
+    // flushing: after a failed write-back Linux marks the pages clean,
+    // so a retry would return `Ok` for data that never reached the
+    // disk. `flush_failed` mirrors `is_some()` so the flush path checks
+    // one atomic, not the mutex.
+    pub(crate) flush_error: std::sync::Mutex<Option<String>>,
+    pub(crate) flush_failed: std::sync::atomic::AtomicBool,
+    // Serializes durable flushes of this mapping, from the OS call to
+    // recording its failure. Without it a flush that starts while
+    // another one is failing can call the OS before the failure is
+    // stored and get `Ok`: on Linux the kernel reports a failed
+    // write-back to only one sync per open file. Lock order: taken
+    // after the mapping's read guard (or with no mapping lock held),
+    // never while holding the write guard, and its holder never waits
+    // for the mapping lock.
+    pub(crate) sync_lock: std::sync::Mutex<()>,
     // Time-based flusher background thread (used only when
     // FlushPolicy::EveryMillis is selected on the builder path). Held
     // here so the worker thread's lifetime is bound to the mapping;
@@ -150,6 +170,9 @@ impl Inner {
             flush_policy: FlushPolicy::Never,
             written_since_last_flush: AtomicU64::new(0),
             writes_since_last_flush: AtomicU64::new(0),
+            flush_error: std::sync::Mutex::new(None),
+            flush_failed: std::sync::atomic::AtomicBool::new(false),
+            sync_lock: std::sync::Mutex::new(()),
             flusher: RwLock::new(None),
             views: ViewRegistry::new(),
             #[cfg(feature = "hugepages")]
@@ -174,6 +197,44 @@ fn claim_file(file: &File, access: Access, checked: bool) -> Result<(Claim, u64)
     }
 }
 
+/// Claim a file this call has just created exclusively at `path`.
+///
+/// Other threads can open the file from the moment it exists, so the
+/// claim can be refused, or another mapping can have filled the file and
+/// gone again (the returned length is then not 0). Either way the file is
+/// not this call's to remove any more. It is removed only if the claim
+/// failed because the OS could not identify the file.
+fn claim_created(file: File, path: &Path, checked: bool) -> Result<(File, Claim, u64)> {
+    match claim_file(&file, Access::Write, checked) {
+        Ok((claim, len)) => Ok((file, claim, len)),
+        Err(e) => {
+            // Closed before removing: Windows cannot delete an open file.
+            drop(file);
+            if !matches!(e, MmapIoError::InvalidMode(_)) {
+                let _ = std::fs::remove_file(path);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Open the existing file at `path` read-write after an exclusive create
+/// said that something is there. If there is no file after all, `path` is
+/// a symlink to a missing one (or the file was removed a moment ago):
+/// create it through the link, as a plain create does. `O_CREAT` is kept
+/// for that case because Linux can refuse it on another user's existing
+/// file (`fs.protected_regular`).
+fn open_present(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    match opts.open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            opts.create(true).truncate(false).open(path)
+        }
+        opened => opened,
+    }
+}
+
 /// `Io` with `ErrorKind::InvalidInput`: a file or argument the call
 /// cannot work with (an empty file on a writable path, a missing size).
 fn invalid_input(msg: &'static str) -> MmapIoError {
@@ -182,16 +243,24 @@ fn invalid_input(msg: &'static str) -> MmapIoError {
 
 /// Set `file` to `new_len` bytes and, unless `sparse`, reserve disk
 /// blocks for the bytes past `old_len` (see `crate::prealloc`). On a
-/// failed reservation the file is put back to `old_len`.
+/// failure the file is put back to `old_len`.
 fn extend_file(file: &File, old_len: u64, new_len: u64, sparse: bool) -> std::io::Result<()> {
-    file.set_len(new_len)?;
-    if !sparse && new_len > old_len {
-        if let Err(e) = crate::prealloc::reserve(file, old_len, new_len - old_len) {
-            let _ = file.set_len(old_len);
-            return Err(e);
-        }
+    use crate::prealloc::{reserve, RESERVE_BEFORE_SET_LEN};
+
+    if sparse || new_len <= old_len {
+        return file.set_len(new_len);
     }
-    Ok(())
+    let grow = new_len - old_len;
+    let extended = if RESERVE_BEFORE_SET_LEN {
+        reserve(file, old_len, grow).and_then(|_| file.set_len(new_len))
+    } else {
+        file.set_len(new_len)
+            .and_then(|()| reserve(file, old_len, grow).map(|_| ()))
+    };
+    if extended.is_err() {
+        let _ = file.set_len(old_len);
+    }
+    extended
 }
 
 /// A file opened for a new `ReadWrite` mapping, sized and registered,
@@ -201,8 +270,9 @@ struct NewFile {
     // (see `Inner::claim`).
     claim: Claim,
     file: File,
-    /// Whether this call created the file (rather than truncating an
-    /// existing one), so a later failure can remove it again.
+    /// Whether this call created the file and nobody else has used it
+    /// since (rather than truncating an existing one), so a later failure
+    /// can remove it again.
     created: bool,
 }
 
@@ -211,40 +281,43 @@ impl NewFile {
     /// bytes, reserving the disk space unless `sparse`.
     ///
     /// The file is created exclusively first, so a failure never
-    /// removes a file this call did not create. An existing file is
+    /// removes a file this call did not create, or one that another
+    /// mapping took over meanwhile. An existing file is
     /// registered before it is truncated: with `checked`, a file another
     /// `MemoryMappedFile` maps is refused and left untouched.
     fn create_truncated(path: &Path, size: u64, sparse: bool, checked: bool) -> Result<Self> {
-        let (file, created) = match OpenOptions::new()
+        let new = match OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(path)
         {
-            Ok(file) => (file, true),
+            Ok(file) => {
+                let (file, claim, len) = claim_created(file, path, checked)?;
+                NewFile {
+                    file,
+                    claim,
+                    created: len == 0,
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                (OpenOptions::new().read(true).write(true).open(path)?, false)
+                let file = open_present(path)?;
+                let (claim, _) = claim_file(&file, Access::Write, checked)?;
+                NewFile {
+                    file,
+                    claim,
+                    created: false,
+                }
             }
             Err(e) => return Err(e.into()),
         };
-        let claim = match claim_file(&file, Access::Write, checked) {
-            Ok((claim, _)) => claim,
-            Err(e) => {
-                if created {
-                    drop(file);
-                    let _ = std::fs::remove_file(path);
-                }
-                return Err(e);
-            }
-        };
-        let new = NewFile {
-            file,
-            claim,
-            created,
-        };
         // A file this call created is empty already; an existing one is
         // truncated first so the new length reads as zeros.
-        let truncated = if created { Ok(()) } else { new.file.set_len(0) };
+        let truncated = if new.created {
+            Ok(())
+        } else {
+            new.file.set_len(0)
+        };
         let sized = truncated.and_then(|()| extend_file(&new.file, 0, size, sparse));
         match sized {
             Ok(()) => Ok(new),
@@ -278,25 +351,60 @@ impl NewFile {
 /// The body of `MemoryMappedFile::flush_rw`, on the shared state, so
 /// the `EveryMillis` worker can flush without holding a
 /// `MemoryMappedFile` handle (see `Drop for MemoryMappedFile`).
-fn flush_rw_inner(inner: &Inner, lock: &RwLock<RawMmapMut>) -> Result<()> {
+fn flush_rw_inner(inner: &Inner, lock: &MapLock<RawMmapMut>) -> Result<()> {
+    // Lock order: the mapping's read guard first (where the OS call
+    // needs the view), then `sync_lock`, as in `flush_range`. Waiting
+    // for the read guard while holding `sync_lock` deadlocks: a
+    // `flush_range` holding a read guard waits for `sync_lock`, a
+    // writer waits for that reader, and a read from a thread that holds
+    // no read guard waits behind the waiting writer.
+    #[cfg(not(target_os = "linux"))]
+    let guard = lock.read();
+    #[cfg(target_os = "linux")]
+    let _ = lock;
+    let _serial = inner
+        .sync_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(e) = inner.stored_flush_error() {
+        return Err(e);
+    }
     // Take the counters before flushing: anything recorded after this
     // point (e.g. an atomic view dropped during the flush, or a write
     // that lands while the lock is released below) stays pending for
     // the next flush.
     let bytes = inner.written_since_last_flush.swap(0, Ordering::AcqRel);
     let writes = inner.writes_since_last_flush.swap(0, Ordering::AcqRel);
+    #[cfg(test)]
+    if let Some(e) = race_probe::injected_flush_error(std::ptr::from_ref(inner) as usize) {
+        inner
+            .written_since_last_flush
+            .fetch_add(bytes, Ordering::AcqRel);
+        inner
+            .writes_since_last_flush
+            .fetch_add(writes, Ordering::AcqRel);
+        return Err(inner.record_flush_error(e.to_string()));
+    }
     #[cfg(target_os = "linux")]
-    let result = {
-        let _ = lock;
-        inner.file.sync_data()
-    };
+    let result = inner.file.sync_data();
+    // `FlushFileBuffers` waits for the device; writers need not wait
+    // with it, so the read guard is released before it.
     #[cfg(windows)]
     let result = {
-        let started = lock.read_recursive().flush_async();
+        let started = guard.flush_async();
+        drop(guard);
         started.and_then(|()| inner.file.sync_data())
     };
-    #[cfg(not(any(target_os = "linux", windows)))]
-    let result = lock.read_recursive().flush();
+    // `msync` hides a full volume; `fsync`, which needs no guard, does
+    // not (see `raw::fsync`).
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let result = {
+        let written = guard.flush();
+        drop(guard);
+        written.and_then(|()| crate::raw::fsync(&inner.file))
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", windows)))]
+    let result = guard.flush();
     if let Err(e) = result {
         inner
             .written_since_last_flush
@@ -304,9 +412,43 @@ fn flush_rw_inner(inner: &Inner, lock: &RwLock<RawMmapMut>) -> Result<()> {
         inner
             .writes_since_last_flush
             .fetch_add(writes, Ordering::AcqRel);
-        return Err(MmapIoError::FlushFailed(e.to_string()));
+        return Err(inner.record_flush_error(e.to_string()));
     }
     Ok(())
+}
+
+impl Inner {
+    /// The stored failure of an earlier flush, as the error every flush
+    /// returns until it is cleared.
+    fn stored_flush_error(&self) -> Option<MmapIoError> {
+        if !self.flush_failed.load(Ordering::Acquire) {
+            return None;
+        }
+        let slot = self
+            .flush_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.as_ref().map(|first| {
+            MmapIoError::FlushFailed(format!(
+                "an earlier flush failed ({first}); data written before it may not be on disk. \
+                 Rewrite it, then call clear_flush_error()"
+            ))
+        })
+    }
+
+    /// Store the failure of a durable flush (the first one wins) and
+    /// return it as the flush's error.
+    fn record_flush_error(&self, message: String) -> MmapIoError {
+        let mut slot = self
+            .flush_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(message.clone());
+        }
+        self.flush_failed.store(true, Ordering::Release);
+        MmapIoError::FlushFailed(message)
+    }
 }
 
 /// Map `file` (opened for reading, `len` bytes long) read-only.
@@ -354,29 +496,30 @@ fn map_rw_inner(path: PathBuf, file: File, len: u64, claim: Claim) -> Result<Inn
         file,
         MmapMode::ReadWrite,
         len,
-        MapVariant::Rw(RwLock::new(mmap)),
+        MapVariant::Rw(MapLock::new(mmap)),
         claim,
     ))
 }
 
-#[doc(hidden)]
-pub enum MapVariant {
+pub(crate) enum MapVariant {
     /// Read-only mapping: `ReadOnly`, and `CopyOnWrite` without the
     /// writable opt-in (the same read-only mapping 1.0 used for it).
     /// Never written or remapped, so readers need no lock.
     Ro(RawMmap),
-    Rw(RwLock<RawMmapMut>),
+    Rw(MapLock<RawMmapMut>),
     /// Writable copy-on-write mapping (opt-in, `map_copy`). Writes go
     /// to private pages and never reach the file. Locked exactly like
-    /// `Rw`: writers take the write lock, readers a read guard.
-    Cow(RwLock<RawMmapMut>),
+    /// `Rw`: writers take the write lock, readers a read guard. Built
+    /// only with the `cow` feature.
+    #[cfg_attr(not(feature = "cow"), allow(dead_code))]
+    Cow(MapLock<RawMmapMut>),
 }
 
 impl MapVariant {
     /// The lock of a writable mapping (`Rw` or writable `Cow`); `None`
     /// for `Ro`.
     #[inline]
-    pub(crate) fn locked(&self) -> Option<&RwLock<RawMmapMut>> {
+    pub(crate) fn locked(&self) -> Option<&MapLock<RawMmapMut>> {
         match self {
             MapVariant::Ro(_) => None,
             MapVariant::Rw(lock) | MapVariant::Cow(lock) => Some(lock),
@@ -451,7 +594,8 @@ impl MapVariant {
 /// ```
 ///
 /// Cloning this struct is cheap; it clones an Arc to the inner state.
-/// For read-write mappings, interior mutability is protected with an `RwLock`.
+/// For read-write mappings, interior mutability is protected with a
+/// reader-writer lock.
 pub struct MemoryMappedFile {
     pub(crate) inner: Arc<Inner>,
 }
@@ -623,7 +767,7 @@ impl MemoryMappedFile {
             file,
             MmapMode::ReadWrite,
             size,
-            MapVariant::Rw(RwLock::new(mmap)),
+            MapVariant::Rw(MapLock::new(mmap)),
             claim,
         )))
     }
@@ -769,11 +913,11 @@ impl MemoryMappedFile {
     /// out of callers keeps the read-only path above small.
     fn as_slice_locked<'a>(
         &'a self,
-        lock: &'a RwLock<RawMmapMut>,
+        lock: &'a MapLock<RawMmapMut>,
         offset: u64,
         len: u64,
     ) -> Result<MappedSlice<'a>> {
-        let map = MapRead::Guarded(lock.read_recursive());
+        let map = MapRead::Guarded(lock.read());
         let (start, end) = slice_range(offset, len, map.len() as u64)?;
         map.into_view(&self.inner.views, start..end)
     }
@@ -1006,7 +1150,7 @@ impl MemoryMappedFile {
         }
         let map = match &self.inner.map {
             MapVariant::Ro(m) => MapRead::Shared(m),
-            MapVariant::Rw(lock) | MapVariant::Cow(lock) => match lock.try_read_recursive() {
+            MapVariant::Rw(lock) | MapVariant::Cow(lock) => match lock.try_read() {
                 Some(guard) => MapRead::Guarded(guard),
                 None => return Ok(None),
             },
@@ -1126,7 +1270,7 @@ impl MemoryMappedFile {
             // so readers can proceed: `flush_rw` only takes recursive
             // read guards, which this read guard satisfies at once, so
             // the call never waits for another holder.
-            let guard = RwLockWriteGuard::downgrade(guard);
+            let guard = WriteGuard::downgrade(guard);
             let flushed = self.flush_rw(lock);
             drop(guard);
             flushed?;
@@ -1181,8 +1325,10 @@ impl MemoryMappedFile {
     ///
     /// - **Linux / Unix**: `msync(MS_SYNC)` over the whole mapping.
     ///   On Linux this writes the dirty pages and the metadata needed
-    ///   to read them back (`fdatasync` semantics). On macOS `msync`
-    ///   does not issue `F_FULLFSYNC`, so the drive's own write cache
+    ///   to read them back (`fdatasync` semantics). On macOS an `fsync`
+    ///   on the file follows since 1.4.0, because `msync` alone returns
+    ///   success when the volume is full and the data was not written.
+    ///   Neither issues `F_FULLFSYNC`, so the drive's own write cache
     ///   may still hold the data.
     /// - **Windows**: `FlushViewOfFile` followed by `FlushFileBuffers`
     ///   on the file handle, which waits for the data to reach the
@@ -1194,7 +1340,7 @@ impl MemoryMappedFile {
     /// Windows (`FlushFileBuffers`; `FlushViewOfFile` still runs under
     /// the read lock), so writers are not stalled while the device
     /// catches up. On macOS and other Unix the read lock is held through
-    /// `msync`, and writers wait for the flush to finish. Bytes written
+    /// `msync`, and writers wait for it to finish. Bytes written
     /// while the flush runs may or may not be included; they stay
     /// counted in [`pending_bytes`](Self::pending_bytes) either way.
     ///
@@ -1212,11 +1358,18 @@ impl MemoryMappedFile {
     /// dirty page, the kernel records the error on the file, reports it
     /// once to the next `fdatasync` / `msync` through each open file, and
     /// on most file systems marks the page clean although its data never
-    /// reached the disk. A second `flush()` then usually returns `Ok`
-    /// without writing anything. Other operating systems do not document
-    /// what they guarantee after a failed flush; assume the same. To
-    /// recover, rewrite the affected data from your own copy and flush
-    /// again, or reopen the file and check what is on disk.
+    /// reached the disk, so a plain retry would return `Ok` without
+    /// writing anything. Other operating systems do not document what
+    /// they guarantee after a failed flush; assume the same.
+    ///
+    /// Since 1.3.0 the mapping therefore remembers the first failure:
+    /// every later `flush`, `flush_range` and policy flush on this
+    /// mapping (and its clones) returns `FlushFailed` without flushing,
+    /// including after a failure in the `EveryMillis` background
+    /// thread. To recover, rewrite the affected data from your own copy,
+    /// call [`clear_flush_error`](Self::clear_flush_error), and flush
+    /// again; or drop the mapping, reopen the file and check what is on
+    /// disk.
     ///
     /// A device error while *reading* a mapped page cannot be returned at
     /// all: the kernel delivers `SIGBUS` (Unix) or an
@@ -1225,8 +1378,9 @@ impl MemoryMappedFile {
     ///
     /// # Errors
     ///
-    /// Returns `MmapIoError::FlushFailed` if flush operation fails; see
-    /// "When a flush fails" above.
+    /// Returns `MmapIoError::FlushFailed` if the flush fails, or if an
+    /// earlier flush of this mapping failed and the failure has not been
+    /// cleared; see "When a flush fails" above.
     pub fn flush(&self) -> Result<()> {
         match &self.inner.map {
             // Copy-on-write pages are private: there is nothing to
@@ -1234,6 +1388,47 @@ impl MemoryMappedFile {
             MapVariant::Ro(_) | MapVariant::Cow(_) => Ok(()),
             MapVariant::Rw(lock) => self.flush_rw(lock),
         }
+    }
+
+    /// Clear the stored failure of an earlier flush and return it, or
+    /// `None` if no flush of this mapping has failed since the last
+    /// clear. Since 1.3.0.
+    ///
+    /// After a flush fails, every later flush of the mapping returns
+    /// `FlushFailed` until this is called (see "When a flush fails" on
+    /// [`flush`](Self::flush)). Call it only after you have dealt with
+    /// the possible loss, typically by rewriting everything written
+    /// since the last successful flush; the next `flush()` then writes
+    /// and reports normally. The failure is shared by all clones of the
+    /// mapping, so clearing it through one clone clears it for all.
+    ///
+    /// Read-only and copy-on-write mappings never store a failure.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use mmap_io::MemoryMappedFile;
+    /// # fn rewrite(_: &MemoryMappedFile) -> Result<(), mmap_io::MmapIoError> { Ok(()) }
+    /// let map = MemoryMappedFile::create_rw("data.bin", 4096)?;
+    /// map.update_region(0, b"record")?;
+    /// if map.flush().is_err() {
+    ///     rewrite(&map)?; // put the data back from your own copy
+    ///     if let Some(first) = map.clear_flush_error() {
+    ///         eprintln!("recovered from: {first}");
+    ///     }
+    ///     map.flush()?;
+    /// }
+    /// # Ok::<(), mmap_io::MmapIoError>(())
+    /// ```
+    #[must_use = "the returned error says what failed; dropping it hides a possible data loss"]
+    pub fn clear_flush_error(&self) -> Option<MmapIoError> {
+        let mut slot = self
+            .inner
+            .flush_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.inner.flush_failed.store(false, Ordering::Release);
+        slot.take().map(MmapIoError::FlushFailed)
     }
 
     /// Durably flush the RW mapping behind `lock` and reset the pending
@@ -1249,8 +1444,10 @@ impl MemoryMappedFile {
     /// - Windows: `FlushViewOfFile` needs the view, so it runs under the
     ///   read guard; `FlushFileBuffers` (`File::sync_data`), which waits
     ///   for the device, runs after the guard is released.
+    /// - macOS and iOS: `msync(MS_SYNC)` under the read guard, then
+    ///   `fsync` on the file without it, which reports a full volume.
     /// - Other Unix: `msync(MS_SYNC)` under the read guard, as before.
-    fn flush_rw(&self, lock: &RwLock<RawMmapMut>) -> Result<()> {
+    fn flush_rw(&self, lock: &MapLock<RawMmapMut>) -> Result<()> {
         flush_rw_inner(&self.inner, lock)
     }
 
@@ -1297,13 +1494,16 @@ impl MemoryMappedFile {
     /// and nothing else happens.
     ///
     /// A failed range flush means the same as a failed
-    /// [`flush`](Self::flush): possible data loss, not retryable. See
-    /// "When a flush fails" there.
+    /// [`flush`](Self::flush): possible data loss, not retryable. It is
+    /// stored like one, and every later flush of the mapping returns it
+    /// until [`clear_flush_error`](Self::clear_flush_error) is called.
+    /// See "When a flush fails" on `flush`.
     ///
     /// # Errors
     ///
     /// Returns `MmapIoError::OutOfBounds` if range exceeds file bounds.
-    /// Returns `MmapIoError::FlushFailed` if flush operation fails.
+    /// Returns `MmapIoError::FlushFailed` if the flush fails, or if an
+    /// earlier flush of this mapping failed and was not cleared.
     pub fn flush_range(&self, offset: u64, len: u64) -> Result<()> {
         if len == 0 {
             return Ok(());
@@ -1318,15 +1518,33 @@ impl MemoryMappedFile {
                 Ok(())
             }
             MapVariant::Rw(lock) => {
-                let guard = lock.read_recursive();
+                let guard = lock.read();
                 let (start, end) = slice_range(offset, len, guard.len() as u64)?;
                 if start == 0 && end == guard.len() {
                     drop(guard);
                     return self.flush();
                 }
-                guard
-                    .flush_range(start, end - start)
-                    .map_err(|e| MmapIoError::FlushFailed(e.to_string()))
+                let _serial = self
+                    .inner
+                    .sync_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(e) = self.inner.stored_flush_error() {
+                    return Err(e);
+                }
+                #[cfg(test)]
+                if let Some(e) = race_probe::injected_flush_error(Arc::as_ptr(&self.inner) as usize)
+                {
+                    return Err(self.inner.record_flush_error(e.to_string()));
+                }
+                let result = guard.flush_range(start, end - start);
+                // As in `flush_rw_inner`.
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                let result = {
+                    drop(guard);
+                    result.and_then(|()| crate::raw::fsync(&self.inner.file))
+                };
+                result.map_err(|e| self.inner.record_flush_error(e.to_string()))
             }
         }
     }
@@ -1370,7 +1588,7 @@ impl MemoryMappedFile {
         match &self.inner.map {
             MapVariant::Ro(_) | MapVariant::Cow(_) => Ok(()),
             MapVariant::Rw(lock) => {
-                let guard = lock.read_recursive();
+                let guard = lock.read();
                 let len = guard.len();
                 self.schedule_mapped(&guard, 0, len)
             }
@@ -1433,7 +1651,7 @@ impl MemoryMappedFile {
                 Ok(())
             }
             MapVariant::Rw(lock) => {
-                let guard = lock.read_recursive();
+                let guard = lock.read();
                 let (start, end) = slice_range(offset, len, guard.len() as u64)?;
                 self.schedule_mapped(&guard, start, end - start)
             }
@@ -2005,7 +2223,7 @@ impl MemoryMappedFile {
     pub unsafe fn as_ptr(&self) -> *const u8 {
         match &self.inner.map {
             MapVariant::Ro(m) => m.as_ptr(),
-            MapVariant::Rw(lock) | MapVariant::Cow(lock) => lock.read_recursive().as_ptr(),
+            MapVariant::Rw(lock) | MapVariant::Cow(lock) => lock.read().as_ptr(),
         }
     }
 
@@ -2033,7 +2251,7 @@ impl MemoryMappedFile {
         // comes from the raw mapping's base pointer (not from a
         // `&[u8]`), so writing through it is permitted.
         let lock = self.write_lock("as_mut_ptr requires a writable mapping")?;
-        let guard = lock.read_recursive();
+        let guard = lock.read();
         // Writes through the pointer are invisible to us; count the
         // whole mapping as pending so EveryMillis/EveryBytes still see
         // a dirty mapping (no-op for copy-on-write).
@@ -2163,7 +2381,7 @@ pub(crate) enum MapRead<'a> {
     /// RO mapping.
     Shared(&'a [u8]),
     /// RW / writable COW mapping, read-locked.
-    Guarded(RwLockReadGuard<'a, RawMmapMut>),
+    Guarded(ReadGuard<'a, RawMmapMut>),
 }
 
 impl<'a> MapRead<'a> {
@@ -2243,14 +2461,14 @@ impl MemoryMappedFile {
     pub(crate) fn map_read(&self) -> MapRead<'_> {
         match &self.inner.map {
             MapVariant::Ro(m) => MapRead::Shared(m),
-            MapVariant::Rw(lock) | MapVariant::Cow(lock) => MapRead::Guarded(lock.read_recursive()),
+            MapVariant::Rw(lock) | MapVariant::Cow(lock) => MapRead::Guarded(lock.read()),
         }
     }
 
     /// The lock of a writable (`ReadWrite` or writable `CopyOnWrite`)
     /// mapping, or `InvalidMode` for a read-only one: `msg` for
     /// `ReadOnly`, a pointer to the writable opt-in for `CopyOnWrite`.
-    pub(crate) fn write_lock(&self, msg: &'static str) -> Result<&RwLock<RawMmapMut>> {
+    pub(crate) fn write_lock(&self, msg: &'static str) -> Result<&MapLock<RawMmapMut>> {
         self.inner.map.locked().ok_or(MmapIoError::InvalidMode(
             if self.inner.mode == MmapMode::CopyOnWrite {
                 ERR_COW_READ_ONLY
@@ -2354,7 +2572,7 @@ fn cow_inner(path: PathBuf, file: File, len: u64, writable: bool, claim: Claim) 
         // current length (see `map_ro_inner`), so the window lies inside
         // the file.
         // Contract: `crate::raw::RawMmapOptions::map_copy` (see `docs/SAFETY.md`, raw mapping layer).
-        MapVariant::Cow(RwLock::new(unsafe {
+        MapVariant::Cow(MapLock::new(unsafe {
             opts.map_copy_with_file_len(&file, len)?
         }))
     } else {
@@ -2696,11 +2914,11 @@ impl MemoryMappedFile {
     /// `as_slice_locked` for why it is out of line.
     fn read_into_locked(
         &self,
-        lock: &RwLock<RawMmapMut>,
+        lock: &MapLock<RawMmapMut>,
         offset: u64,
         buf: &mut [u8],
     ) -> Result<()> {
-        let map = MapRead::Guarded(lock.read_recursive());
+        let map = MapRead::Guarded(lock.read());
         let (start, _end) = slice_range(offset, buf.len() as u64, map.len() as u64)?;
         map.copy_to(&self.inner.views, start, buf);
         Ok(())
@@ -2725,10 +2943,13 @@ impl MemoryMappedFile {
     ///   not be determined (e.g. `/proc/self/smaps` unreadable, no
     ///   matching entry found).
     ///
-    /// On Linux, this parses `/proc/self/smaps`, locating the entry
-    /// whose address range contains the mapping's base, and inspects
-    /// `AnonHugePages`, `Private_Hugetlb`, and `Shared_Hugetlb`. Any
-    /// non-zero value yields `Some(true)`.
+    /// On Linux, this parses `/proc/self/smaps` and inspects the
+    /// entries that cover the mapping: `AnonHugePages`,
+    /// `ShmemPmdMapped` (tmpfs and shmem files), `FilePmdMapped` (other
+    /// files), `Private_Hugetlb` and `Shared_Hugetlb`. Any non-zero
+    /// value yields `Some(true)`. Before 1.4.0 the two `PmdMapped`
+    /// fields were not read, so a file on a tmpfs with huge pages
+    /// reported `Some(false)`.
     ///
     /// # Notes
     ///
@@ -2739,8 +2960,8 @@ impl MemoryMappedFile {
     pub fn is_hugepage_backed(&self) -> Option<bool> {
         #[cfg(target_os = "linux")]
         {
-            let base = self.base_addr()?;
-            smaps_hugepage_lookup(base)
+            let (base, len) = self.addr_range();
+            smaps_hugepage_lookup(base, len)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -2748,65 +2969,64 @@ impl MemoryMappedFile {
         }
     }
 
-    /// Return the base address of the mapping as a `usize`. The lock
+    /// Return the base address and length of the mapping. The lock
     /// (for RW) is released before the address is returned; the address
     /// remains the kernel-reported base for the mapping's current
     /// generation. If a concurrent `resize` runs between this call and
     /// any subsequent address-keyed lookup, the lookup may not find the
     /// mapping. Callers must treat that as "unknown".
     #[cfg(target_os = "linux")]
-    fn base_addr(&self) -> Option<usize> {
-        match &self.inner.map {
-            MapVariant::Ro(m) => Some(m.as_ptr() as usize),
-            MapVariant::Rw(lock) | MapVariant::Cow(lock) => {
-                Some(lock.read_recursive().as_ptr() as usize)
-            }
-        }
+    fn addr_range(&self) -> (usize, usize) {
+        let map = self.map_read();
+        (map.base_ptr() as usize, map.len())
     }
 }
 
+/// Whether huge pages back any part of `[base, base + len)`, from
+/// `/proc/self/smaps`; `None` if that cannot be told.
 #[cfg(target_os = "linux")]
-pub(crate) fn smaps_hugepage_lookup(base: usize) -> Option<bool> {
-    use std::io::BufRead;
+pub(crate) fn smaps_hugepage_lookup(base: usize, len: usize) -> Option<bool> {
     let file = std::fs::File::open("/proc/self/smaps").ok()?;
-    let reader = std::io::BufReader::new(file);
+    smaps_hugepage_status(std::io::BufReader::new(file), base, len)
+}
 
+/// The `smaps` fields that count huge pages: transparent ones of
+/// anonymous memory, of tmpfs and shmem files, and of other files, and
+/// hugetlbfs pages.
+#[cfg(any(target_os = "linux", test))]
+const SMAPS_HUGE_FIELDS: &[&str] = &[
+    "AnonHugePages:",
+    "ShmemPmdMapped:",
+    "FilePmdMapped:",
+    "Private_Hugetlb:",
+    "Shared_Hugetlb:",
+];
+
+/// [`smaps_hugepage_lookup`] on the text of an `smaps` file. The kernel
+/// splits a mapping into several entries when `madvise` or `mlock` treats
+/// a part of it differently, so every entry in the range counts.
+#[cfg(any(target_os = "linux", test))]
+fn smaps_hugepage_status(smaps: impl std::io::BufRead, base: usize, len: usize) -> Option<bool> {
+    let end = base.saturating_add(len);
+    let mut found = None;
     let mut in_range = false;
-    let mut found_any_hugepage = false;
-    let mut matched_at_least_once = false;
-
-    for line in reader.lines() {
+    for line in smaps.lines() {
         let line = line.ok()?;
         if let Some((lo, hi)) = parse_smaps_range(&line) {
+            in_range = lo < end && base < hi;
             if in_range {
-                // Just finished the matched entry. Decide.
-                return Some(found_any_hugepage);
+                found = Some(false);
             }
-            if base >= lo && base < hi {
-                in_range = true;
-                matched_at_least_once = true;
-                found_any_hugepage = false;
-            }
-        } else if in_range {
-            if let Some(kb) = parse_smaps_kb_field(
-                &line,
-                &["AnonHugePages:", "Private_Hugetlb:", "Shared_Hugetlb:"],
-            ) {
-                if kb > 0 {
-                    found_any_hugepage = true;
-                }
-            }
+        } else if in_range
+            && parse_smaps_kb_field(&line, SMAPS_HUGE_FIELDS).is_some_and(|kb| kb > 0)
+        {
+            return Some(true);
         }
     }
-
-    if matched_at_least_once {
-        Some(found_any_hugepage)
-    } else {
-        None
-    }
+    found
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn parse_smaps_range(line: &str) -> Option<(usize, usize)> {
     // Range header lines look like:
     //   7f1234567000-7f1234578000 rw-s 00000000 00:00 0
@@ -2818,7 +3038,7 @@ fn parse_smaps_range(line: &str) -> Option<(usize, usize)> {
     Some((lo, hi))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn parse_smaps_kb_field(line: &str, prefixes: &[&str]) -> Option<u64> {
     for p in prefixes {
         if let Some(rest) = line.strip_prefix(p) {
@@ -3151,21 +3371,27 @@ impl MemoryMappedFileBuilder {
             .create_new(true)
             .open(&self.path)?;
         let path = self.path.clone();
-        // A file this call just created exclusively cannot be mapped by
-        // anyone else yet, so the claim cannot conflict.
-        let result =
-            claim_file(&file, Access::Write, self.checked()).and_then(
-                |(claim, _)| match extend_file(&file, 0, size, self.sparse) {
-                    Ok(()) => self.finish_rw(file, size, claim),
-                    Err(e) => {
-                        drop(file);
-                        Err(e.into())
-                    }
-                },
-            );
+        let (file, claim, len) = claim_created(file, &path, self.checked())?;
+        if len != 0 {
+            // Another mapping opened the new file, filled it and is gone
+            // again. That call was the one to create it.
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+        }
+        let result = match extend_file(&file, 0, size, self.sparse) {
+            Ok(()) => self.finish_rw(file, size, claim),
+            Err(e) => {
+                // Released while the file is still open (see
+                // `Inner::claim`), and the file closed before the
+                // removal below.
+                drop(claim);
+                drop(file);
+                Err(e.into())
+            }
+        };
         if result.is_err() {
-            // We created the file exclusively a moment ago and it holds
-            // no data: remove it rather than leave a stray file. The
+            // We created the file exclusively a moment ago, and it was
+            // still empty when we claimed it: remove it rather than leave
+            // a stray file. The
             // handle is closed by now (Windows cannot delete open files).
             let _ = std::fs::remove_file(path);
         }
@@ -3303,7 +3529,7 @@ impl MemoryMappedFileBuilder {
             file,
             MmapMode::ReadWrite,
             len,
-            MapVariant::Rw(RwLock::new(mmap)),
+            MapVariant::Rw(MapLock::new(mmap)),
             claim,
         );
         let mmap_file = MemoryMappedFile::from_inner(Inner {
@@ -3359,58 +3585,50 @@ fn open_or_create_rw_file(
     sparse: bool,
     checked: bool,
 ) -> Result<(File, u64, Claim)> {
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true);
-    // Two passes cover the race where another process creates the
-    // file between our failed open and our exclusive create.
-    for _ in 0..2 {
-        match opts.open(path) {
-            Ok(file) => {
-                let (claim, len) = claim_file(&file, Access::Write, checked)?;
-                if len > 0 {
-                    return Ok((file, len, claim));
+    let existing = |file: File| -> Result<(File, Claim, u64)> {
+        let (claim, len) = claim_file(&file, Access::Write, checked)?;
+        Ok((file, claim, len))
+    };
+    let mut created = false;
+    let (file, claim, len) = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => existing(file)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Checked before anything is created.
+            validated_create_size(size)?;
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(file) => {
+                    created = true;
+                    claim_created(file, path, checked)?
                 }
-                let size = validated_create_size(size)?;
-                extend_file(&file, 0, size, sparse)?;
-                return Ok((file, size, claim));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let size = validated_create_size(size)?;
-                match OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .open(path)
-                {
-                    Ok(file) => {
-                        let claimed =
-                            claim_file(&file, Access::Write, checked).and_then(|(claim, _)| {
-                                extend_file(&file, 0, size, sparse)
-                                    .map(|()| claim)
-                                    .map_err(MmapIoError::from)
-                            });
-                        return match claimed {
-                            Ok(claim) => Ok((file, size, claim)),
-                            Err(e) => {
-                                // Created exclusively a moment ago and
-                                // still empty: remove it again.
-                                drop(file);
-                                let _ = std::fs::remove_file(path);
-                                Err(e)
-                            }
-                        };
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => return Err(e.into()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    existing(open_present(path)?)?
                 }
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => return Err(e.into()),
         }
+        Err(e) => return Err(e.into()),
+    };
+    // Also for a file this call created: another mapping can have filled
+    // it before the claim.
+    if len > 0 {
+        return Ok((file, len, claim));
     }
-    // Created and deleted again by someone else twice in a row.
-    Err(MmapIoError::Io(std::io::Error::other(
-        "file was concurrently created and removed",
-    )))
+    let size = validated_create_size(size)?;
+    if let Err(e) = extend_file(&file, 0, size, sparse) {
+        // Released while the file is still open (see `Inner::claim`).
+        drop(claim);
+        drop(file);
+        if created {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(e.into());
+    }
+    Ok((file, size, claim))
 }
 
 /// Attach an `EveryMillis(ms)` background flusher to `mmap_file`.
@@ -3470,7 +3688,7 @@ fn sub_slice_ptr(guard: &RawMmapMut, range: std::ops::Range<usize>) -> *const [u
 /// For file-backed mappings, dropping it adds its length to
 /// [`MemoryMappedFile::pending_bytes`]; the bytes are assumed written.
 pub struct MappedSliceMut<'a> {
-    guard: RwLockWriteGuard<'a, RawMmapMut>,
+    guard: WriteGuard<'a, RawMmapMut>,
     range: std::ops::Range<usize>,
     /// Pending-bytes counter of the owning `MemoryMappedFile`; `None`
     /// for `AnonymousMmap`, which has nothing to flush.
@@ -3482,7 +3700,7 @@ impl<'a> MappedSliceMut<'a> {
     /// lifetime. Used by `AnonymousMmap`, which has no flush
     /// accounting.
     pub(crate) fn guarded(
-        guard: RwLockWriteGuard<'a, RawMmapMut>,
+        guard: WriteGuard<'a, RawMmapMut>,
         range: std::ops::Range<usize>,
     ) -> Self {
         Self {
@@ -3573,7 +3791,7 @@ enum MappedSliceInner<'a> {
     /// range arithmetic or bounds checks.
     Guarded {
         _reg: PlainReg<'a>,
-        _guard: RwLockReadGuard<'a, RawMmapMut>,
+        _guard: ReadGuard<'a, RawMmapMut>,
         bytes: *const [u8],
     },
     /// Owned copy of the bytes, used for iterator items that overlap a
@@ -3589,10 +3807,9 @@ enum MappedSliceInner<'a> {
 // writable COW the held read guard excludes every writer and the
 // plain-view registration excludes atomic views of the same bytes. `Owned` holds
 // a `&[u8]` and `Snapshot` a `Box<[u8]>`, both `Send + Sync`.
-// `Guarded` holds a parking_lot read guard, which is `Send` because
-// this crate enables parking_lot's `send_guard` feature (checked at
-// compile time by `_ASSERT_GUARDS_SEND_SYNC` below) and `Sync` because
-// `RawMmapMut` is `Sync`, plus a `PlainReg` (a shared reference to the
+// `Guarded` holds a `MapLock` read guard, which is `Send` and `Sync`
+// because `RawMmapMut` is `Send + Sync` (checked at compile time by
+// `_ASSERT_GUARDS_SEND_SYNC` below), plus a `PlainReg` (a shared reference to the
 // `Sync` registry and two indices, or nothing without the `atomic`
 // feature). The raw `bytes` pointer is only a cached view of memory
 // owned by that guarded mapping, so moving or sharing it across
@@ -3603,13 +3820,13 @@ unsafe impl Sync for MappedSlice<'_> {}
 
 /// Compile-time proof that the guards stored in `MappedSlice`,
 /// `MappedSliceMut`, the iterators, and the atomic views are
-/// `Send + Sync`. This fails to build if parking_lot's `send_guard`
-/// feature is ever dropped, which would make the `unsafe impl Send`
-/// blocks in this crate unsound.
+/// `Send + Sync`. This fails to build if a change to `MapLock` ever
+/// makes its guards `!Send` or `!Sync`, which would make the
+/// `unsafe impl Send` blocks in this crate unsound.
 const _ASSERT_GUARDS_SEND_SYNC: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<RwLockReadGuard<'static, RawMmapMut>>();
-    assert_send_sync::<RwLockWriteGuard<'static, RawMmapMut>>();
+    assert_send_sync::<ReadGuard<'static, RawMmapMut>>();
+    assert_send_sync::<WriteGuard<'static, RawMmapMut>>();
 };
 
 impl<'a> MappedSlice<'a> {
@@ -3632,7 +3849,7 @@ impl<'a> MappedSlice<'a> {
     /// validate the range against `guard.len()` first.
     #[inline]
     pub(crate) fn guarded(
-        guard: RwLockReadGuard<'a, RawMmapMut>,
+        guard: ReadGuard<'a, RawMmapMut>,
         reg: PlainReg<'a>,
         range: std::ops::Range<usize>,
     ) -> Self {
@@ -4012,6 +4229,57 @@ pub(crate) mod race_probe {
         *IN_LAST_DROP.lock().expect("probe") = Some((key, pause));
     }
 
+    /// Pending injected flush failures, per mapping (tests run in
+    /// parallel, each on its own mapping).
+    static FAIL_FLUSHES: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+
+    /// Make the next `count` durable flushes of the mapping at `key`
+    /// fail at the OS call, as a device write error would.
+    pub(crate) fn set_fail_flushes(key: usize, count: u32) {
+        let mut slots = FAIL_FLUSHES.lock().expect("probe");
+        slots.retain(|(k, _)| *k != key);
+        slots.push((key, count));
+    }
+
+    /// Injected flushes of the mapping at `key` not yet consumed.
+    pub(crate) fn flush_failures_left(key: usize) -> u32 {
+        let slots = FAIL_FLUSHES.lock().expect("probe");
+        slots.iter().find(|(k, _)| *k == key).map_or(0, |(_, n)| *n)
+    }
+
+    static PAUSE_AFTER_FAILURE: Mutex<Option<(usize, Duration)>> = Mutex::new(None);
+
+    /// After the next injected failure of the mapping at `key` is
+    /// consumed, sleep for `pause` before the flush reports it: the
+    /// window in which the OS has reported the error but the mapping
+    /// has not stored it yet.
+    pub(crate) fn set_pause_after_failure(key: usize, pause: Duration) {
+        *PAUSE_AFTER_FAILURE.lock().expect("probe") = Some((key, pause));
+    }
+
+    /// `Some(error)` if this flush of the mapping at `key` must fail.
+    pub(crate) fn injected_flush_error(key: usize) -> Option<std::io::Error> {
+        {
+            let mut slots = FAIL_FLUSHES.lock().expect("probe");
+            let slot = slots.iter_mut().find(|(k, n)| *k == key && *n > 0)?;
+            slot.1 -= 1;
+        }
+        let pause = {
+            let mut p = PAUSE_AFTER_FAILURE.lock().expect("probe");
+            match *p {
+                Some((k, d)) if k == key => {
+                    *p = None;
+                    Some(d)
+                }
+                _ => None,
+            }
+        };
+        if let Some(d) = pause {
+            std::thread::sleep(d);
+        }
+        Some(std::io::Error::other("injected write-back failure"))
+    }
+
     pub(crate) fn after_failed_unwrap(key: usize) {
         let mut slot = AFTER_FAILED_UNWRAP.lock().expect("probe");
         if slot.as_ref().is_some_and(|(k, _)| *k == key) {
@@ -4028,6 +4296,138 @@ pub(crate) mod race_probe {
             drop(slot);
             std::thread::sleep(pause);
         }
+    }
+}
+
+/// Creating calls that race with another mapping of the path. The hook
+/// runs between creating the file and claiming it, the window in which
+/// another thread can open, claim and use the new file.
+#[cfg(test)]
+mod create_race_tests {
+    use std::cell::RefCell;
+    use std::path::Path;
+    use std::rc::Rc;
+
+    use super::MemoryMappedFile;
+    use crate::errors::{MmapIoError, Result};
+    use crate::registry::race_probe::set_before_register;
+
+    type Create = fn(&Path) -> Result<MemoryMappedFile>;
+
+    const CREATES: [(&str, Create); 4] = [
+        ("create_rw", |p| MemoryMappedFile::create_rw(p, 4096)),
+        ("open_or_create", |p| {
+            MemoryMappedFile::open_or_create(p, 4096)
+        }),
+        ("builder create", |p| {
+            MemoryMappedFile::builder(p).size(4096).create()
+        }),
+        ("create_new", |p| {
+            MemoryMappedFile::builder(p).size(4096).create_new()
+        }),
+    ];
+
+    /// The other thread wins and keeps its mapping: the loser is refused
+    /// and must leave the winner's file alone. Up to 1.3.0 it removed it,
+    /// and everything written through the winner's mapping was lost.
+    #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+    #[test]
+    fn losing_a_create_race_does_not_delete_the_winners_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, create) in CREATES {
+            let path = dir.path().join(name);
+            let winner = Rc::new(RefCell::new(None));
+            let (slot, other) = (Rc::clone(&winner), path.clone());
+            set_before_register(move || {
+                let m = MemoryMappedFile::open_or_create(&other, 8192).expect("winner");
+                *slot.borrow_mut() = Some(m);
+            });
+            let lost = create(&path);
+            assert!(
+                matches!(lost, Err(MmapIoError::InvalidMode(_))),
+                "{name}: {lost:?}"
+            );
+            let winner = winner.borrow_mut().take().expect("hook ran");
+            winner.update_region(0, b"kept").expect("write");
+            winner.flush().expect("flush");
+            drop(winner);
+            let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((bytes.len(), &bytes[..4]), (8192, &b"kept"[..]), "{name}");
+        }
+    }
+
+    /// The other thread fills the new file and is gone again before the
+    /// claim: each call must treat the file as the existing one it now is.
+    #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+    #[test]
+    fn a_new_file_filled_before_the_claim_is_an_existing_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, create) in CREATES {
+            let path = dir.path().join(name);
+            let other = path.clone();
+            set_before_register(move || {
+                let m = MemoryMappedFile::open_or_create(&other, 8192).expect("other");
+                m.update_region(0, b"data").expect("write");
+            });
+            let result = create(&path);
+            match name {
+                // Never truncates: opens it as it is.
+                "open_or_create" => {
+                    let m = result.expect(name);
+                    assert_eq!(m.len(), 8192, "{name}");
+                    assert_eq!(&*m.as_slice(0, 4).expect("read"), b"data");
+                }
+                // Refuses a file that exists, and leaves it alone.
+                "create_new" => {
+                    assert!(
+                        matches!(&result, Err(MmapIoError::Io(e))
+                            if e.kind() == std::io::ErrorKind::AlreadyExists),
+                        "{name}: {result:?}"
+                    );
+                    let bytes = std::fs::read(&path).expect("still there");
+                    assert_eq!((bytes.len(), &bytes[..4]), (8192, &b"data"[..]));
+                }
+                // Truncate, so the file reads as zeros.
+                _ => {
+                    let m = result.expect(name);
+                    assert_eq!(m.len(), 4096, "{name}");
+                    assert_eq!(&*m.as_slice(0, 4).expect("read"), &[0u8; 4], "{name}");
+                }
+            }
+        }
+    }
+
+    /// A symlink to a missing file: the target is created, as
+    /// `File::create` does. `create_new` refuses the link itself.
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+    #[test]
+    fn a_dangling_symlink_creates_its_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, create) in CREATES {
+            let target = dir.path().join(format!("{name}.target"));
+            let link = dir.path().join(name);
+            std::os::unix::fs::symlink(&target, &link).expect("symlink");
+            let result = create(&link);
+            if name == "create_new" {
+                assert!(
+                    matches!(&result, Err(MmapIoError::Io(e))
+                        if e.kind() == std::io::ErrorKind::AlreadyExists),
+                    "{name}: {result:?}"
+                );
+                assert!(!target.exists());
+                continue;
+            }
+            assert_eq!(result.expect(name).len(), 4096, "{name}");
+            assert_eq!(std::fs::metadata(&target).expect(name).len(), 4096);
+        }
+        let src = dir.path().join("src");
+        std::fs::write(&src, b"copied").expect("src");
+        let (target, link) = (dir.path().join("copy.target"), dir.path().join("copy"));
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        #[allow(deprecated)]
+        crate::copy_mmap(&src, &link).expect("copy_mmap");
+        assert_eq!(std::fs::read(&target).expect("target"), b"copied");
     }
 }
 
@@ -4091,6 +4491,72 @@ mod unmap_race_tests {
             "the surviving handle lost its EveryMillis worker"
         );
         drop(a);
+    }
+}
+
+#[cfg(test)]
+mod smaps_status_tests {
+    //! `is_hugepage_backed` on fixed `smaps` text (all platforms).
+
+    use super::smaps_hugepage_status;
+
+    /// Entries as the kernel writes them (6.x, shortened): a mapping of
+    /// a file in `[0x10000, 0x30000)` that `madvise` or `mlock` on a part
+    /// has split in two, next to unrelated neighbours that use huge pages.
+    fn smaps(first: &str, second: &str) -> String {
+        format!(
+            "0000f000-00010000 rw-p 00000000 00:00 0 [heap]\n\
+             Size:                  4 kB\n\
+             AnonHugePages:      2048 kB\n\
+             VmFlags: rd wr mr mw me ac sd\n\
+             00010000-00020000 rw-s 00000000 00:2a 3 /t/f.bin\n\
+             Rss:                  64 kB\n\
+             {first}\n\
+             VmFlags: rd wr sh mr mw me ms sd\n\
+             00020000-00030000 rw-s 00010000 00:2a 3 /t/f.bin\n\
+             Rss:                  64 kB\n\
+             {second}\n\
+             VmFlags: rd wr sh mr mw me ms lo sd\n\
+             00030000-00040000 rw-p 00000000 00:00 0\n\
+             AnonHugePages:      2048 kB\n"
+        )
+    }
+
+    fn status(text: &str, base: usize, len: usize) -> Option<bool> {
+        smaps_hugepage_status(text.as_bytes(), base, len)
+    }
+
+    #[test]
+    fn every_kind_of_huge_page_counts() {
+        for field in [
+            "AnonHugePages",
+            "ShmemPmdMapped",
+            "FilePmdMapped",
+            "Shared_Hugetlb",
+            "Private_Hugetlb",
+        ] {
+            let text = smaps(&format!("{field}:     2048 kB"), "THPeligible: 1");
+            assert_eq!(status(&text, 0x10000, 0x20000), Some(true), "{field}");
+            let text = smaps(&format!("{field}:        0 kB"), "THPeligible: 1");
+            assert_eq!(status(&text, 0x10000, 0x20000), Some(false), "{field}");
+        }
+    }
+
+    /// "Any portion" includes the parts past the first entry.
+    #[test]
+    fn a_split_mapping_is_checked_to_its_end() {
+        let text = smaps("ShmemPmdMapped: 0 kB", "AnonHugePages: 2048 kB");
+        assert_eq!(status(&text, 0x10000, 0x20000), Some(true));
+        // Only the first half: neither the second half nor the
+        // neighbours count.
+        assert_eq!(status(&text, 0x10000, 0x10000), Some(false));
+    }
+
+    #[test]
+    fn an_unmapped_range_is_unknown() {
+        let text = smaps("AnonHugePages: 2048 kB", "AnonHugePages: 2048 kB");
+        assert_eq!(status(&text, 0x50000, 0x1000), None);
+        assert_eq!(status("", 0x10000, 0x1000), None);
     }
 }
 
@@ -4169,20 +4635,20 @@ mod smaps_tests {
     #[test]
     fn lookup_of_an_unmapped_address_is_unknown() {
         // Page zero is never mapped (vm.mmap_min_addr).
-        assert_eq!(smaps_hugepage_lookup(0), None);
-        assert_eq!(smaps_hugepage_lookup(1), None);
+        assert_eq!(smaps_hugepage_lookup(0, 1), None);
+        assert_eq!(smaps_hugepage_lookup(1, 1), None);
     }
 
     #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
     #[test]
     fn lookup_of_live_mappings_is_known() {
         let heap = vec![1u8; 1 << 20];
-        assert!(smaps_hugepage_lookup(heap.as_ptr() as usize).is_some());
+        assert!(smaps_hugepage_lookup(heap.as_ptr() as usize, heap.len()).is_some());
         let stack = 0u64;
-        assert!(smaps_hugepage_lookup(std::ptr::addr_of!(stack) as usize).is_some());
+        assert!(smaps_hugepage_lookup(std::ptr::addr_of!(stack) as usize, 8).is_some());
         // The last entry in smaps (no header follows it) is decided at
         // end of input. Its address is not fixed, so just exercise it.
-        let _ = smaps_hugepage_lookup(usize::MAX - 4095);
+        let _ = smaps_hugepage_lookup(usize::MAX - 4095, 4095);
     }
 
     #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
@@ -4205,6 +4671,144 @@ mod smaps_tests {
             )
         };
         m.fill(7);
-        assert!(smaps_hugepage_lookup(m.as_ptr() as usize).is_some());
+        assert!(smaps_hugepage_lookup(m.as_ptr() as usize, len).is_some());
+    }
+}
+
+#[cfg(test)]
+mod flush_error_tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::race_probe;
+    use super::{MemoryMappedFile, MmapMode};
+    use crate::errors::MmapIoError;
+    use crate::flush::FlushPolicy;
+
+    fn rw_map(dir: &tempfile::TempDir, name: &str, policy: FlushPolicy) -> MemoryMappedFile {
+        MemoryMappedFile::builder(dir.path().join(name))
+            .mode(MmapMode::ReadWrite)
+            .size(8192)
+            .flush_policy(policy)
+            .create()
+            .expect("create")
+    }
+
+    fn key(m: &MemoryMappedFile) -> usize {
+        Arc::as_ptr(&m.inner) as usize
+    }
+
+    /// On Linux a failed write-back is reported once and the pages are
+    /// then marked clean, so the next flush returns `Ok` although the
+    /// data never reached the disk (reproduced with dm-error). A flush
+    /// after a failed flush must report the failure again.
+    #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+    #[test]
+    fn a_flush_after_a_failed_flush_reports_the_failure_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let m = rw_map(&dir, "sticky.bin", FlushPolicy::Never);
+        m.update_region(0, b"BBBB").expect("write");
+        race_probe::set_fail_flushes(key(&m), 1);
+        assert!(matches!(m.flush(), Err(MmapIoError::FlushFailed(_))));
+        match m.flush() {
+            Err(MmapIoError::FlushFailed(msg)) => assert_eq!(
+                msg,
+                "an earlier flush failed (injected write-back failure); data written before \
+                 it may not be on disk. Rewrite it, then call clear_flush_error()"
+            ),
+            other => panic!("second flush returned {other:?} after a failed flush"),
+        }
+        let clone = m.clone();
+        assert!(
+            matches!(clone.flush(), Err(MmapIoError::FlushFailed(_))),
+            "a clone of the same mapping returned Ok after a failed flush"
+        );
+    }
+
+    /// A failed partial `flush_range` is a failed flush too.
+    #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+    #[test]
+    fn a_failed_range_flush_is_reported_by_the_next_flush() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let m = rw_map(&dir, "range.bin", FlushPolicy::Never);
+        m.update_region(0, b"BBBB").expect("write");
+        race_probe::set_fail_flushes(key(&m), 1);
+        assert!(matches!(
+            m.flush_range(0, 4096),
+            Err(MmapIoError::FlushFailed(_))
+        ));
+        assert!(
+            matches!(m.flush(), Err(MmapIoError::FlushFailed(_))),
+            "flush returned Ok after a failed flush_range"
+        );
+    }
+
+    /// The `EveryMillis` worker has nobody to return an error to; its
+    /// failure must reach the next explicit flush instead of vanishing.
+    #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+    #[test]
+    fn a_background_flush_failure_is_reported_by_the_next_flush() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let m = rw_map(&dir, "worker.bin", FlushPolicy::EveryMillis(5));
+        race_probe::set_fail_flushes(key(&m), 1);
+        // Widen the window between the worker getting the error from the
+        // OS and storing it; an explicit flush in that window must still
+        // report the failure (seen on macOS CI before the fix).
+        race_probe::set_pause_after_failure(key(&m), Duration::from_millis(300));
+        m.update_region(0, b"BBBB").expect("write");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while race_probe::flush_failures_left(key(&m)) > 0 {
+            assert!(Instant::now() < deadline, "the worker never flushed");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            matches!(m.flush(), Err(MmapIoError::FlushFailed(_))),
+            "the worker's failed flush was lost: explicit flush returned Ok"
+        );
+    }
+
+    /// `clear_flush_error` hands back the first failure once, and the
+    /// next flush writes again.
+    #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+    #[test]
+    fn clearing_the_failure_lets_the_next_flush_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let m = rw_map(&dir, "clear.bin", FlushPolicy::Never);
+        assert!(m.clear_flush_error().is_none(), "nothing stored yet");
+        m.update_region(0, b"BBBB").expect("write");
+        race_probe::set_fail_flushes(key(&m), 2);
+        let Err(MmapIoError::FlushFailed(first)) = m.flush() else {
+            panic!("injected failure not reported");
+        };
+        // The stored failure is returned without calling the OS again,
+        // so the second injected failure is still pending.
+        assert!(m.flush().is_err());
+        assert_eq!(race_probe::flush_failures_left(key(&m)), 1);
+        match m.clone().clear_flush_error() {
+            Some(MmapIoError::FlushFailed(msg)) => assert_eq!(msg, first),
+            other => panic!("expected the first failure, got {other:?}"),
+        }
+        assert!(m.clear_flush_error().is_none(), "cleared for every clone");
+        // The next flush reaches the OS again: it consumes the second
+        // injected failure, and after clearing that one, succeeds.
+        assert!(m.flush().is_err());
+        assert_eq!(race_probe::flush_failures_left(key(&m)), 0);
+        let _ = m.clear_flush_error();
+        m.update_region(0, b"CCCC").expect("write");
+        m.flush().expect("flush after clearing");
+        assert_eq!(m.pending_bytes(), 0);
+        drop(dir);
+    }
+
+    /// Read-only and copy-on-write mappings never store a failure.
+    #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+    #[test]
+    fn read_only_mappings_have_no_stored_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ro.bin");
+        std::fs::write(&path, [0u8; 4096]).expect("write file");
+        let m = MemoryMappedFile::open_ro(&path).expect("open");
+        assert!(m.flush().is_ok());
+        assert!(m.clear_flush_error().is_none());
     }
 }

@@ -1,10 +1,10 @@
 [package]
 name = "mmap-io"
-version = "1.3.0"
+version = "1.4.0"
 edition = "2021"
 rust-version = "1.75"
 readme = "README.md"
-license = "Apache-2.0"
+license = "MIT OR Apache-2.0"
 publish = true
 description = "Zero-copy memory-mapped file I/O for Rust. Safe concurrent reads, writes, and atomic views across Linux, macOS, and Windows. Built for databases, log structures, game runtimes, caches, and IPC."
 keywords = [
@@ -41,6 +41,9 @@ blocking = { version = "1", optional = true }
 # contract. Note: parking_lot rejects `send_guard` together with its
 # `deadlock_detection` feature at compile time.
 parking_lot = { version = "0.12", features = ["send_guard"] }
+# Parking for the mapping lock (`src/map_lock.rs`); already in the tree
+# through `parking_lot`.
+parking_lot_core = "0.9"
 log = "0.4"
 # Native file-change watchers (inotify on Linux, FSEvents on macOS,
 # ReadDirectoryChangesW on Windows). Optional; activated by the
@@ -56,6 +59,12 @@ bytes = { version = "1", optional = true }
 # posix_fadvise). Only Unix code paths use it.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Model checking of the mapping lock and the view slots:
+# `RUSTFLAGS="--cfg mmap_io_loom" cargo test --release --lib loom_tests` (CI: hardening.yml).
+# Never built otherwise.
+[target.'cfg(mmap_io_loom)'.dependencies]
+loom = "0.7"
 
 [dev-dependencies]
 # Benchmarking framework
@@ -142,3 +151,6 @@ required-features = ["atomic"]
 
 [package.metadata.docs.rs]
 all-features = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mmap_io_loom)"] }

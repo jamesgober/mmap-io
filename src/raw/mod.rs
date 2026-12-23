@@ -106,6 +106,8 @@ mod range;
 mod unix;
 #[cfg(unix)]
 use unix as os;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) use unix::fsync;
 
 #[cfg(windows)]
 mod windows;
@@ -1371,6 +1373,11 @@ impl RawMmapMut {
     /// return without error the data is on stable storage as far as
     /// the OS can tell (macOS: like `fsync`, this does not force the
     /// drive's own cache; use `F_FULLFSYNC` on the file for that).
+    /// One exception on macOS: `msync` returns success when the pages
+    /// could not be written because the volume is full. Only an `fsync`
+    /// on the file, for example `File::sync_all`, reports that;
+    /// [`MemoryMappedFile::flush`](crate::MemoryMappedFile::flush) does
+    /// it, this type does not keep the file.
     /// File metadata such as the modification time may not be updated.
     ///
     /// Copy-on-write and anonymous mappings have nothing to write back;
@@ -1400,6 +1407,10 @@ impl RawMmapMut {
     /// Start writing all modified pages of the window back to the file
     /// without waiting for completion (`msync(MS_ASYNC)` on Unix,
     /// `FlushViewOfFile` on Windows). Not durable on return.
+    ///
+    /// On Linux `msync(MS_ASYNC)` does nothing: the kernel writes modified
+    /// pages back on its own schedule either way. The managed
+    /// `MemoryMappedFile::schedule_flush` does start write-back there.
     ///
     /// # Errors
     ///

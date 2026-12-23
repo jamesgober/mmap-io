@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-23
+
+Minor release: fixes from a second full audit of the crate, and concurrent reads of one mapping that scale with threads. Upgrade from 1.3.0 in particular: an open that races with a resize could map past the end of the file there. No API was added or changed.
+
+### Security
+
+- **Soundness: an open that races with a resize maps the file's real length (regression in 1.3.0).** 1.3.0 read the length of the file just before it registered the mapping. If another mapping of the same file in this process resized it and was dropped in between, the new mapping used the old length: after a shrink, `open_ro`, `open_rw`, `open_cow` and `from_file` returned a mapping that reached past the end of the file, and a read there passed the bounds check and raised `SIGBUS` on Unix (on Windows the open failed); and `open_or_create`, which had seen an empty file, could cut a file that had been filled meanwhile back to its default size. The length is now read again when a writable mapping went away during the open. An open without such a race still costs one `fstat`.
+
+### Performance
+
+- **Reads of one read-write mapping scale with threads.** Read-write mappings, writable copy-on-write mappings and `AnonymousMmap` now guard their bytes with a reader-biased lock (BRAVO, Dice and Kogan 2019) instead of `parking_lot::RwLock`, whose single reader count made concurrent reads of one mapping slower as threads were added. While no writer is active, each reader marks one of 64 per-lock slots on its own cache line. Measured on Linux (WSL2 6.18, Ubuntu 24.04, AMD Ryzen 9 9950X3D, rustc 1.95.0; new bench `rw_read_scaling`, 8-byte `read_into` at random offsets of one mapping, default features, three alternating rounds on a machine with other load): 82 to 90 M reads/s on 1 thread and 24 to 28 M/s on 16 before, 84 to 119 M/s and 669 to 828 M/s now. Single-thread, ns per call (minimum over 300 batches, medians of 5 alternating runs): `read_into` 8 B 9.60 -> 7.15, `as_slice` 64 B 9.12 -> 6.41, `update_region` 8 B 13.57 -> 13.78, `as_slice_mut` 64 B 18.33 -> 18.36; `read_into` of 4 KiB is 5% slower (28.31 -> 29.70). With the `atomic` feature, see the next entry. No API change.
+- **With the `atomic` feature, reads of one read-write mapping scale with threads too.** The view registry, which keeps atomic views and plain reads of the same bytes apart, took a shard mutex twice for every `MappedSlice` and its own read lock for every `read_into` and `touch`. Plain views and copies now publish their byte range in one of 64 per-mapping slots, each a single word on its own cache line, and atomic views announce themselves and scan the slots; a handshake checked with loom guarantees that an overlapping pair is never both let through. Measured on Linux (WSL2 6.18, Ubuntu 24.04, AMD Ryzen 9 9950X3D, rustc 1.95.0, `atomic` feature, medians of 5 alternating runs on a machine with other load): 8-byte `read_into` plus 8-byte `as_slice` at random offsets of one mapping, 35.6 -> 45.0 M calls/s on 1 thread, 33.2 -> 137.2 on 4, 18.8 -> 419.7 on 16. Single-thread, ns per call (minimum over 300 batches): `as_slice` 64 B 35.71 -> 25.91, `read_into` 8 B 16.81 -> 14.66, `read_into` 4 KiB 33.47 -> 32.52; writes unchanged (`update_region` 8 B 14.52 -> 14.49, `as_slice_mut` 64 B 19.23 -> 19.27). Views spread over a large mapping gain most: 64-byte `as_slice` at random offsets of a 16 MiB mapping (bench `rw_views/as_slice_64`, GitHub runner with an Intel Xeon 6973P-C, rustc 1.100.1, medians of 3 alternating rounds) 52.6 -> 28.9 ns. Plain views still cost more with the feature on than off (`as_slice` 64 B is about 7 ns without it). Ranges of 4 MiB or more or past 1 TiB, and calls that find the slots near their thread's taken, use the old locked paths. No behaviour or API change.
+- **Writers are no longer starved by a steady stream of readers.** New readers now wait while a writer waits, which `read_recursive` did not do. A thread that already holds a view can still take another one while a writer waits: a writer that cannot get in within about 1.6 ms steps back, lets readers in, and tries again.
+
+### Fixed
+
+- **Losing a race to create a file no longer deletes the winner's file.** When two threads created the same path at once (`create_rw`, `open_or_create`, the builder's `create` and `create_new`), the second could map the new file before the first had registered it. The first call was then refused, and removed the file on its way out: the other mapping went on writing and flushing to a deleted file. The refused call now leaves the file alone. If the other mapping filled the new file and was dropped again, `create_new` now fails with `AlreadyExists` instead of resizing it, and `create_rw` clears it instead of keeping its bytes.
+- **macOS: `flush()` and `flush_range()` report a full volume.** On macOS `msync` returns success when the volume has no room for the pages, so a flush of a sparse file on a full volume returned `Ok` for data that was never written. An `fsync` on the file, which does report it, now follows. `RawMmapMut::flush` does not keep the file and is unchanged; its docs say so.
+- **macOS: `create_rw` and a growing `resize` reserve the file's own blocks.** The space was reserved behind the end of the file, so writing the new pages on a full APFS volume still failed, and every written page took a second block (3 MiB on disk for a 1 MiB file grown to 2 MiB). The space is now reserved before the file is extended.
+- **`is_hugepage_backed()` sees huge pages of file mappings.** It read only the `/proc/self/smaps` fields for anonymous memory and hugetlbfs, so a file on a tmpfs mounted with `huge=always`, the main case where `huge_pages(true)` has an effect, reported `Some(false)` while the kernel mapped it with huge pages. It now also reads `ShmemPmdMapped` and `FilePmdMapped`, and looks at every entry of a mapping that `advise` or `lock` on a part of it has split, not only the first.
+- **Creating through a symlink to a missing file works again.** `create_rw`, the builder's `create`, `open_or_create` and `copy_mmap` create the link's target, as `File::create` and `std::fs::copy` do. 1.2.0 (1.3.0 for `copy_mmap`) failed with an error.
+- **Windows: a file can be truncated as soon as its last mapping is dropped.** Dropping a mapping released its registration before it unmapped the file, so a `create_rw`, a shrinking `resize` or a `copy_mmap` on another thread could be let through too early and fail with OS error 1224 ("user-mapped section open"). The file is now unmapped first.
+- **Windows: `unlock` and `unlock_all` unlock a partly locked range.** Windows refuses to unlock a range if any page of it is not locked, and that error was reported as success, so after `lock(0, 4096)` and `unlock_all()` the first page stayed locked until the mapping was dropped. The locked pages of the range are now unlocked, as on Unix.
+- **Bytes written by a `chunks_mut` closure that then panics count as pending.** If the caller caught the panic, `pending_bytes()` had missed them, and an `EveryMillis` mapping, which flushes only when something is pending, did not write them out in the background. An explicit `flush()` always did.
+- **`watch` reports a mapped file that is removed or replaced as `Removed` on Linux.** The mapping keeps the old file alive, so Linux only reported a metadata change, the watch stayed active on the old file, and changes to a new file at the path were missed. The callback now gets `Removed` and the watch ends, as documented.
+- **`watch` works on Windows for a file opened through another spelling of its name** (`DATA.BIN` for `data.bin`, or the short 8.3 name). `watch` returned `Ok`, and no event ever arrived.
+- **No `watch` callback runs after its handle is dropped.** Events queued before the drop were still delivered, for example several more after a callback dropped its own handle.
+
+### Documentation
+
+- **Samples and contracts that no longer matched the code.** One sample in `docs/API.md` deadlocked and one did not compile; several descriptions in the README, `docs/` and the rustdoc were out of date.
+
+## [1.3.0] - 2026-12-11
+
+### Added
+
+- **`MemoryMappedFile::clear_flush_error()`**: clears the stored failure of an earlier flush and returns it (see "A failed flush stays failed until you clear it" under Changed).
+
 ### Performance
 
 - **Read-only accessors are inlined.** `as_slice`, `as_slice_bytes` and `read_into` are now `#[inline]`, with the read-only case resolved in the caller and the locked (read-write, writable copy-on-write) case kept out of line. Before, every call crossed the crate boundary and returned its `Result` through memory, which cost more than the bounds check and pointer the read itself needs. Measured on Windows 11 (AMD Zen 5, rustc 1.95.0, cargo release defaults, 256 MiB file, medians of 9 interleaved rounds), reading a `u64` at a random offset of a read-only mapping:
@@ -42,6 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A failed flush stays failed until you clear it.** After a durable flush fails, every later `flush`, `flush_range` and policy flush of that mapping, and of its clones, returns `MmapIoError::FlushFailed` without flushing, until the new `MemoryMappedFile::clear_flush_error()` is called (it returns the first failure). Before, a retry called the OS again, and on Linux that retry returns `Ok` because the kernel reports a failed write-back once and marks the pages clean: reproduced with a dm-error device on Linux 6.18 (ext4), where the retry returned `Ok`, `pending_bytes()` dropped to 0, and the file on disk still held the old bytes. The `EveryMillis` background thread, which used to drop its errors, now stores them the same way, so the next explicit `flush()` reports them. Durable flushes of one mapping are serialized from the OS call to storing its failure, so a flush that runs while another one is failing cannot return `Ok` either (on Linux only one sync per open file is told about a failed write-back). To recover: rewrite the data written since the last successful flush, call `clear_flush_error()`, flush again.
+- **Licence: `MIT OR Apache-2.0`** (was `Apache-2.0`), the usual choice for Rust crates, so the crate can be used wherever either licence is required. `LICENSE` is now `LICENSE-APACHE`, next to a new `LICENSE-MIT`. Releases up to 1.2.0 stay under Apache-2.0 only.
 - **`copy_mmap(path, path)` on one file is an error** (`MmapIoError::Io`, `ErrorKind::InvalidInput`) instead of destroying it: on Unix `std::fs::copy` opens the destination with `O_TRUNC` before it reads the source, so copying a file onto itself (also through a hard link or `./`) left it empty.
 - **A failed `copy_mmap` no longer leaves a destination it created.** The destination is now created (empty, exclusively) before the copy so that it can be checked; if the copy then fails, that file is removed again. An existing destination is never removed.
 
@@ -1021,7 +1061,9 @@ impls. Everything is additive; no API breaks.
 - Basic README.
 
 <!-- LINK REFERENCE -->
-[Unreleased]: https://github.com/jamesgober/mmap-io/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/jamesgober/mmap-io/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/jamesgober/mmap-io/compare/v1.3.0...v1.4.0
+[1.3.0]: https://github.com/jamesgober/mmap-io/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/jamesgober/mmap-io/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/jamesgober/mmap-io/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/jamesgober/mmap-io/compare/v1.0.0...v1.1.0

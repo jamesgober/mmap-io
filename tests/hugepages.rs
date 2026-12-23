@@ -206,3 +206,38 @@ fn test_hugepages_does_not_prefault_the_file() {
     );
     drop(mmap);
 }
+
+/// A file on a tmpfs with huge pages is mapped with huge pages, and
+/// `is_hugepage_backed` says so. It said `Some(false)` up to 1.3.0,
+/// which did not read the `smaps` field for shmem.
+///
+/// Needs `MMAP_IO_HUGE_FS` set to a directory on a tmpfs mounted with
+/// `huge=always` and at least 16 MiB free. Skipped otherwise.
+#[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+#[test]
+fn tmpfs_huge_pages_are_reported() {
+    let Some(dir) = std::env::var_os("MMAP_IO_HUGE_FS") else {
+        eprintln!("MMAP_IO_HUGE_FS not set; skipped");
+        return;
+    };
+    let path = std::path::PathBuf::from(dir).join("huge.bin");
+    let size = 8 * 1024 * 1024;
+    let map = MemoryMappedFile::builder(&path)
+        .mode(MmapMode::ReadWrite)
+        .size(size)
+        .huge_pages(true)
+        .create()
+        .expect("create on tmpfs");
+    // Fault every page in: only mapped huge pages are counted.
+    map.update_region(0, &vec![7u8; size as usize])
+        .expect("write");
+    let backed = map.is_hugepage_backed();
+    drop(map);
+    let ro = MemoryMappedFile::open_ro(&path).expect("open_ro");
+    ro.touch_pages().expect("touch");
+    let ro_backed = ro.is_hugepage_backed();
+    drop(ro);
+    let _ = fs::remove_file(&path);
+    assert_eq!(backed, Some(true), "read-write mapping");
+    assert_eq!(ro_backed, Some(true), "read-only mapping");
+}

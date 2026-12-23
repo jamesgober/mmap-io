@@ -126,32 +126,36 @@ pub fn copy_mmap<P: AsRef<Path>>(src: P, dst: P) -> Result<()> {
 /// found" and the copy would otherwise be truncated by the copy.
 fn open_destination(dst: &Path) -> std::io::Result<(File, bool)> {
     use std::io::ErrorKind;
-    for _ in 0..2 {
-        match File::open(dst) {
-            Ok(file) => return Ok((file, false)),
-            // Not readable, but perhaps writable, which is all the copy
-            // needs. Opening without `truncate` leaves the content alone.
-            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-                return Ok((fs::OpenOptions::new().write(true).open(dst)?, false));
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                match fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(dst)
-                {
-                    Ok(file) => return Ok((file, true)),
-                    // Created by someone else meanwhile: identify that one.
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-                    Err(e) => return Err(e),
-                }
-            }
-            Err(e) => return Err(e),
+    match File::open(dst) {
+        Ok(file) => Ok((file, false)),
+        // Not readable, but perhaps writable, which is all the copy
+        // needs. Opening without `truncate` leaves the content alone.
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            Ok((fs::OpenOptions::new().write(true).open(dst)?, false))
         }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dst)
+            {
+                Ok(file) => Ok((file, true)),
+                // Created by someone else meanwhile: identify that one.
+                // Or a symlink to a missing file: create that file
+                // through the link, as `std::fs::copy` would.
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    let file = fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(dst)?;
+                    Ok((file, false))
+                }
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
     }
-    Err(std::io::Error::other(
-        "destination was concurrently created and removed",
-    ))
 }
 
 /// The body of [`copy_mmap`] and `copy_mmap_async`.
@@ -195,8 +199,8 @@ pub(crate) fn copy_file(src: &Path, dst: &Path) -> Result<()> {
     {
         Ok(Acquired::Claimed(claim)) => claim,
         Ok(Acquired::Refused(_)) => {
-            // An existing file (a file this call just created cannot be
-            // mapped yet); it is left untouched.
+            // An existing file, or one this call created and another
+            // mapping has taken over since; it is left untouched.
             return Err(MmapIoError::InvalidMode(
                 "the destination file is mapped by a MemoryMappedFile in this process; \
                  copying over it would change or truncate the bytes behind that mapping's \

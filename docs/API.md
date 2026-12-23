@@ -28,6 +28,7 @@ Complete reference for public-facing APIs. Each item lists its signature, parame
 - **[Manager Functions](#manager-functions)**
   - [create_mmap](#create_mmap)
   - [load_mmap](#load_mmap)
+  - [write_mmap](#write_mmap)
   - [update_region](#update_region)
   - [flush](#flush)
   - [copy_mmap](#copy_mmap)
@@ -50,6 +51,7 @@ Complete reference for public-facing APIs. Each item lists its signature, parame
   - [update_region](#update_region-1)
   - [try_as_slice / try_as_slice_mut / try_update_region](#try_as_slice--try_as_slice_mut--try_update_region) (1.1.0)
   - [flush](#flush-1)
+  - [clear_flush_error](#clear_flush_error) (1.3.0)
   - [flush_range](#flush_range)
   - [schedule_flush / schedule_flush_range](#schedule_flush--schedule_flush_range) (1.1.0)
   - [resize](#resize)
@@ -182,7 +184,7 @@ By default, the following features are enabled:
 > Add the following to your Cargo.toml file:
 ```toml
 [dependencies]
-mmap-io = { version = "1.0.0" }
+mmap-io = { version = "1.4" }
 ```
 
 > Or install using Cargo:
@@ -198,7 +200,7 @@ Enable additional features by using the pre-defined [features flags](#features) 
 > ##### Manual Install with Features:
 ```toml
 [dependencies]
-mmap-io = { version = "1.0.0", features = ["cow", "locking"] }
+mmap-io = { version = "1.4", features = ["cow", "locking"] }
 ```
 > ##### Cargo Install with Features:
 ```bash
@@ -213,7 +215,7 @@ If you're building for minimal environments or want total control over feature f
 > ##### Manual Install without Default Features:
 ```toml
 [dependencies]
-mmap-io = { version = "1.0.0", default-features = false, features = ["locking"] }
+mmap-io = { version = "1.4", default-features = false, features = ["locking"] }
 ```
 
 > ##### Cargo Install without Default Features:
@@ -253,7 +255,7 @@ let mmap = MemoryMappedFile::create_rw("data.bin", 1024)?;
 
 *(Since 1.0.0)*
 
-Process-local memory mapping with no backing file. Useful for shared scratch memory between threads and as a kernel-side substrate for IPC patterns. Pages are zero-initialized on first touch; memory is released when the value is dropped.
+Process-local memory mapping with no backing file. Useful for shared scratch memory between threads. It cannot be shared with another process; for that, map a file in both. Pages are zero-initialized on first touch; memory is released when the value is dropped.
 
 ```rust
 pub struct AnonymousMmap { /* private fields */ }
@@ -487,7 +489,7 @@ pub fn load_mmap<P: AsRef<Path>>(path: P, mode: MmapMode) -> Result<MemoryMapped
 
 **Errors**:
 - `MmapIoError::Io` if file doesn't exist or can't be opened
-- `MmapIoError::ResizeFailed` if file is zero-length (for RW mode)
+- `MmapIoError::Io` with `ErrorKind::InvalidInput` if the file is zero-length (`ReadWrite` and `CopyOnWrite`; `ResizeFailed` before 1.2.0)
 
 **Example**:
 ```rust
@@ -499,13 +501,28 @@ let rw_mmap = load_mmap("data.bin", MmapMode::ReadWrite)?;
 
 <br>
 
+### write_mmap
+
+```rust
+pub fn write_mmap<P: AsRef<Path>>(path: P, offset: u64, data: &[u8]) -> Result<()>
+```
+
+**Description**: Maps the whole file at `path` read-write, writes `data` at `offset`, and unmaps it; it does not flush. Since 1.2.0 it fails with `InvalidMode`, writing nothing, while another `MemoryMappedFile` of the file is alive in this process; write through that handle instead.
+
+**Errors**:
+- `MmapIoError::Io` if the file can't be opened, or is zero-length (`ErrorKind::InvalidInput`)
+- `MmapIoError::InvalidMode` if the file is mapped elsewhere in this process
+- `MmapIoError::OutOfBounds` if offset + data.len() exceeds file size
+
+<br>
+
 ### update_region
 
 ```rust
 pub fn update_region(mmap: &MemoryMappedFile, offset: u64, data: &[u8]) -> Result<()>
 ```
 
-**Description**: Writes data to the memory-mapped file at the specified offset. Maps the whole file read-write, writes, and unmaps; it does not flush. Since 1.2.0 it fails with `InvalidMode`, writing nothing, while another `MemoryMappedFile` of the file is alive in this process; write through that handle instead.
+**Description**: Writes data to the memory-mapped file at the specified offset. The same as `MemoryMappedFile::update_region`, flush policy included.
 
 **Parameters**:
 - `mmap`: The memory-mapped file to write to
@@ -515,7 +532,7 @@ pub fn update_region(mmap: &MemoryMappedFile, offset: u64, data: &[u8]) -> Resul
 **Returns**: `Result<()>`
 
 **Errors**:
-- `MmapIoError::InvalidMode` if not in ReadWrite mode
+- `MmapIoError::InvalidMode` on `ReadOnly` or read-only `CopyOnWrite` mappings
 - `MmapIoError::OutOfBounds` if offset + data.len() exceeds file size
 
 **Example**:
@@ -713,7 +730,7 @@ pub fn open_cow<P: AsRef<Path>>(path: P) -> Result<Self>
 
 **Errors**:
 - `MmapIoError::Io` if the file cannot be opened or mapped.
-- `MmapIoError::ResizeFailed` if the file is zero-length.
+- `MmapIoError::Io` with `ErrorKind::InvalidInput` if the file is zero-length (`ResizeFailed` before 1.2.0).
 
 **Example**:
 ```rust
@@ -783,6 +800,7 @@ On ReadWrite mappings, the returned slice holds an internal read guard for its l
 
 **Errors**:
 - `MmapIoError::OutOfBounds` if range exceeds file bounds
+- `MmapIoError::InvalidMode` if the range overlaps a live atomic view (since 1.1.0)
 
 **Example**:
 ```rust
@@ -802,7 +820,7 @@ consume(&*data);
 pub fn as_slice_mut(&self, offset: u64, len: u64) -> Result<MappedSliceMut<'_>>
 ```
 
-**Description**: Returns a mutable slice guard for the specified range. Only available in ReadWrite mode. The guard holds the write lock until dropped; every other reader and writer waits. When the guard drops, its length is added to `pending_bytes()`.
+**Description**: Returns a mutable slice guard for the specified range. Available on `ReadWrite` and writable `CopyOnWrite` mappings. The guard holds the write lock until dropped; every other reader and writer waits. When the guard drops, its length is added to `pending_bytes()`.
 
 **Parameters**:
 - `offset`: Starting byte offset
@@ -811,7 +829,7 @@ pub fn as_slice_mut(&self, offset: u64, len: u64) -> Result<MappedSliceMut<'_>>
 **Returns**: `Result<MappedSliceMut>` - Guard providing mutable access
 
 **Errors**:
-- `MmapIoError::InvalidMode` if not in ReadWrite mode
+- `MmapIoError::InvalidMode` on `ReadOnly` or read-only `CopyOnWrite` mappings
 - `MmapIoError::OutOfBounds` if range exceeds file bounds
 
 **Example**:
@@ -866,7 +884,7 @@ pub fn update_region(&self, offset: u64, data: &[u8]) -> Result<()>
 **Returns**: `Result<()>`
 
 **Errors**:
-- `MmapIoError::InvalidMode` if not in ReadWrite mode
+- `MmapIoError::InvalidMode` on `ReadOnly` or read-only `CopyOnWrite` mappings
 - `MmapIoError::OutOfBounds` if range exceeds file bounds
 
 **Example**:
@@ -925,14 +943,26 @@ assert!(mmap.try_update_region(100, b"x")?);
 pub fn flush(&self) -> Result<()>
 ```
 
-**Description**: Writes all dirty pages back to the file and waits for the OS to report them written. On a ReadWrite mapping it always flushes, whatever `pending_bytes()` says (before 1.1 it skipped the flush when the counter was zero, which under the default policy was always). Per platform: on Linux `fdatasync` on the file (since 1.2; for a shared file mapping this is what `msync(MS_SYNC)` does, and it runs without the mapping lock); `msync(MS_SYNC)` on macOS and other Unix (on macOS this does not issue `F_FULLFSYNC`, so the drive cache may still hold data); `FlushViewOfFile` + `FlushFileBuffers` on Windows. Resets `pending_bytes()` to 0. No-op for ReadOnly and CopyOnWrite.
+**Description**: Writes all dirty pages back to the file and waits for the OS to report them written. On a ReadWrite mapping it always flushes, whatever `pending_bytes()` says (before 1.1 it skipped the flush when the counter was zero, which under the default policy was always). Per platform: on Linux `fdatasync` on the file (since 1.2; for a shared file mapping this is what `msync(MS_SYNC)` does, and it runs without the mapping lock); `msync(MS_SYNC)` on macOS and other Unix, followed on macOS by `fsync` on the file (since 1.4.0: `msync` alone returns success there when the volume is full and the data was not written; neither issues `F_FULLFSYNC`, so the drive cache may still hold data); `FlushViewOfFile` + `FlushFileBuffers` on Windows. Resets `pending_bytes()` to 0. No-op for ReadOnly and CopyOnWrite.
 
-**When a flush fails**: treat `FlushFailed` as possible data loss for everything written since the last successful flush, not as something to retry. On Linux a failed write-back is reported once to the next `fdatasync` / `msync` through each open file, and on most file systems the page is then marked clean although its data never reached the disk, so a second `flush()` usually returns `Ok` without writing anything. Other systems do not document what they guarantee after a failed flush; assume the same. Recover by rewriting the data from your own copy and flushing again, or by reopening the file and checking it. A device error while *reading* a mapped page cannot be returned at all: it is `SIGBUS` on Unix and `EXCEPTION_IN_PAGE_ERROR` on Windows.
+**When a flush fails**: treat `FlushFailed` as possible data loss for everything written since the last successful flush, not as something to retry. On Linux a failed write-back is reported once to the next `fdatasync` / `msync` through each open file, and on most file systems the page is then marked clean although its data never reached the disk, so a second `flush()` usually returns `Ok` without writing anything. Other systems do not document what they guarantee after a failed flush; assume the same. Since 1.3.0 the mapping remembers the first failure: every later `flush`, `flush_range` and policy flush of it (and of its clones), including the `EveryMillis` background thread, returns `FlushFailed` without flushing until `clear_flush_error()` is called. Recover by rewriting the data from your own copy, calling `clear_flush_error()`, and flushing again; or by dropping the mapping, reopening the file and checking it. A device error while *reading* a mapped page cannot be returned at all: it is `SIGBUS` on Unix and `EXCEPTION_IN_PAGE_ERROR` on Windows.
 
 **Returns**: `Result<()>`
 
 **Errors**:
 - `MmapIoError::FlushFailed` if flush operation fails (see above)
+
+<br>
+
+### clear_flush_error
+
+*(Since 1.3.0)*
+
+```rust
+pub fn clear_flush_error(&self) -> Option<MmapIoError>
+```
+
+**Description**: Clears the stored failure of an earlier flush and returns it, or `None` if no flush has failed since the last clear. Until it is called, every flush of the mapping and its clones returns `FlushFailed`. Call it after rewriting the data that may be lost; see "When a flush fails" above.
 
 <br>
 
@@ -1203,7 +1233,7 @@ pub fn from_file<P: AsRef<Path>>(file: File, mode: MmapMode, path: P) -> Result<
 **Returns**: `Result<MemoryMappedFile>`
 
 **Errors**:
-- `MmapIoError::ResizeFailed` if the file is zero-length on ReadWrite or CopyOnWrite
+- `MmapIoError::Io` with `ErrorKind::InvalidInput` if the file is zero-length on ReadWrite or CopyOnWrite (`ResizeFailed` before 1.2.0)
 - `MmapIoError::Io` if metadata or mapping fails
 
 **Example**:
@@ -1290,14 +1320,14 @@ pub unsafe fn as_ptr(&self) -> *const u8
 pub unsafe fn as_mut_ptr(&self) -> Result<*mut u8>
 ```
 
-**Description**: Raw mutable pointer to the start of the mapped region (ReadWrite only). Since 0.9.8.
+**Description**: Raw mutable pointer to the start of the mapped region (`ReadWrite` and, since 1.1.0, writable `CopyOnWrite`). Since 0.9.8.
 
 **Safety**: Same contract as `as_ptr`, plus the caller MUST NOT alias this pointer with any live Rust `&` reference to the same bytes (a `MappedSlice` would alias).
 
 **Returns**: `Result<*mut u8>`
 
 **Errors**:
-- `MmapIoError::InvalidMode` if the mapping is not ReadWrite
+- `MmapIoError::InvalidMode` on `ReadOnly` or read-only `CopyOnWrite` mappings
 
 <br>
 
@@ -1334,7 +1364,7 @@ pub fn touch_pages(&self) -> Result<()>
 **Returns**: `Result<()>`
 
 **Errors**:
-- `MmapIoError::Io` if memory access fails
+- None today; the `Result` is kept so a later version can report a failure. If a page cannot be read from the disk, the OS raises `SIGBUS` (Unix) or `EXCEPTION_IN_PAGE_ERROR` (Windows), which cannot be returned.
 
 **Performance**:
 - **Time Complexity**: O(n) where n is the number of pages
@@ -1371,7 +1401,6 @@ pub fn touch_pages_range(&self, offset: u64, len: u64) -> Result<()>
 
 **Errors**:
 - `MmapIoError::OutOfBounds` if range exceeds file bounds
-- `MmapIoError::Io` if memory access fails
 
 **Example**:
 ```rust
@@ -1455,7 +1484,7 @@ pub fn is_hugepage_backed(&self) -> Option<bool>
 - `Some(false)` if the mapping is backed by regular pages only.
 - `None` on non-Linux platforms, or when the status cannot be determined (e.g. `/proc/self/smaps` unreadable, no matching entry).
 
-On Linux, parses `/proc/self/smaps` and inspects the `AnonHugePages`, `Private_Hugetlb`, and `Shared_Hugetlb` fields of the entry containing the mapping's base address.
+On Linux, parses `/proc/self/smaps` and inspects the `AnonHugePages`, `ShmemPmdMapped` (tmpfs and shmem files), `FilePmdMapped` (other files), `Private_Hugetlb` and `Shared_Hugetlb` fields of the entries that cover the mapping. Before 1.4.0 the two `PmdMapped` fields were not read, so a file on a tmpfs with huge pages reported `Some(false)`.
 
 **Notes**: Treat `None` as "unknown", not as "definitely regular pages". The result reflects state at the moment of the call; the kernel may promote or demote pages over time (Transparent Huge Pages).
 
@@ -1520,10 +1549,10 @@ Behavior:
 - Always: `flush()` runs after each `update_region()` call.
 - EveryBytes(n): after an `update_region()` call, flushes if `pending_bytes()` (which also counts the other write paths) is at least n.
 - EveryWrites(w): flushes after every w-th `update_region()` call.
-- EveryMillis(ms): a background thread wakes every `ms` milliseconds and flushes if `pending_bytes()` is non-zero. It is started by every builder path (`create`, `open`, `open_or_create`) and is stopped and joined when the last handle to the mapping drops. **Errors from these background flushes are not reported.** On Linux the kernel reports a failed write-back once, possibly to the background flush, so a later explicit `flush()` can return `Ok` although the data is not on disk. Use `EveryMillis` to bound how much unflushed data piles up, not as a durability guarantee; where you must know the data is durable, call `flush()` yourself.
+- EveryMillis(ms): a background thread wakes every `ms` milliseconds and flushes if `pending_bytes()` is non-zero. It is started by every builder path (`create`, `create_new`, `open`, `open_or_create`) and is stopped and joined when the last handle to the mapping drops. A failed background flush is stored: the next `flush()` returns it, and nothing is flushed until `clear_flush_error()` is called (since 1.3.0). Use `EveryMillis` to bound how much unflushed data piles up, not as a durability guarantee; where you must know the data is durable, call `flush()` yourself.
 
 Notes:
-- `flush()` is synchronous: `msync(MS_SYNC)` on Unix, `FlushViewOfFile` + `FlushFileBuffers` on Windows. macOS `msync` does not issue `F_FULLFSYNC`.
+- `flush()` is synchronous: `msync(MS_SYNC)` on Unix, `FlushViewOfFile` + `FlushFileBuffers` on Windows. On macOS `fsync` follows since 1.4.0, so that a full volume is an error; neither issues `F_FULLFSYNC`.
 - ReadOnly and COW mappings treat flush() as a no-op (writable COW writes stay in private pages by design).
 
 <hr>
@@ -1756,7 +1785,7 @@ pub fn atomic_u64(&self, offset: u64) -> Result<AtomicView<'_, AtomicU64>>
 **Returns**: `Result<AtomicView<'_, AtomicU64>>` - wrapper that derefs to `&AtomicU64`
 
 **Errors**:
-- `MmapIoError::InvalidMode` if the mapping is not ReadWrite
+- `MmapIoError::InvalidMode` on `ReadOnly` or read-only `CopyOnWrite` mappings, or if the range overlaps a live `MappedSlice`, iterator item or atomic view of the other size
 - `MmapIoError::Misaligned` if offset is not 8-byte aligned
 - `MmapIoError::OutOfBounds` if offset + 8 exceeds file bounds
 
@@ -1786,7 +1815,7 @@ pub fn atomic_u32(&self, offset: u64) -> Result<AtomicView<'_, AtomicU32>>
 **Returns**: `Result<AtomicView<'_, AtomicU32>>` - wrapper that derefs to `&AtomicU32`
 
 **Errors**:
-- `MmapIoError::InvalidMode` if the mapping is not ReadWrite
+- `MmapIoError::InvalidMode` on `ReadOnly` or read-only `CopyOnWrite` mappings, or if the range overlaps a live `MappedSlice`, iterator item or atomic view of the other size
 - `MmapIoError::Misaligned` if offset is not 4-byte aligned
 - `MmapIoError::OutOfBounds` if offset + 4 exceeds file bounds
 
@@ -1807,6 +1836,8 @@ pub fn atomic_u64_slice(&self, offset: u64, count: usize) -> Result<AtomicSliceV
 
 **Returns**: `Result<AtomicSliceView<'_, AtomicU64>>` - wrapper that derefs to `&[AtomicU64]`
 
+**Errors**: as [atomic_u64](#atomic_u64), over the whole range
+
 <br>
 
 #### atomic_u32_slice
@@ -1824,6 +1855,8 @@ pub fn atomic_u32_slice(&self, offset: u64, count: usize) -> Result<AtomicSliceV
 
 **Returns**: `Result<AtomicSliceView<'_, AtomicU32>>` - wrapper that derefs to `&[AtomicU32]`
 
+**Errors**: as [atomic_u32](#atomic_u32), over the whole range
+
 <br>
 
 ### Memory Locking (feature = "locking")
@@ -1835,7 +1868,7 @@ pub fn atomic_u32_slice(&self, offset: u64, count: usize) -> Result<AtomicSliceV
 pub fn lock(&self, offset: u64, len: u64) -> Result<()>
 ```
 
-**Description**: Locks memory pages to prevent them from being swapped out. Requires appropriate privileges.
+**Description**: Locks memory pages to prevent them from being swapped out. Requires appropriate privileges. `resize()` maps the file anew, and the new mapping is not locked: lock it again after a resize.
 
 **Parameters**:
 - `offset`: Starting byte offset
@@ -1979,8 +2012,8 @@ pub struct ChangeEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeKind {
     Modified,  // File content was modified
-    Metadata,  // File metadata changed
-    Removed,   // File was removed
+    Metadata,  // File metadata changed (not reported on Windows: Modified there)
+    Removed,   // File was removed, renamed away or replaced; the watch ends
 }
 ```
 <hr>
@@ -2063,7 +2096,7 @@ pub async fn update_region_async(&self, offset: u64, data: &[u8]) -> Result<()>
 **Returns**: `Result<()>`
 
 **Errors**:
-- `MmapIoError::InvalidMode` if not in `ReadWrite` mode
+- `MmapIoError::InvalidMode` on `ReadOnly` or read-only `CopyOnWrite` mappings
 - `MmapIoError::OutOfBounds` if `offset + data.len()` exceeds file bounds
 - `MmapIoError::FlushFailed` if the post-write flush fails
 
@@ -2454,7 +2487,10 @@ space.
 - **Durability.** `FlushViewOfFile` alone does not wait for the disk;
   `flush` therefore also calls `FlushFileBuffers`. On macOS, `msync`
   and `fsync` do not force the drive's write cache; use
-  `F_FULLFSYNC` on the file when that matters.
+  `F_FULLFSYNC` on the file when that matters. macOS `msync` also
+  returns success when the volume is full and the pages were not
+  written: sync the file as well (`File::sync_all`) to see that error.
+  `MemoryMappedFile::flush` does so since 1.4.0.
 - **Empty windows.** An empty file, `len(0)`, or an offset equal to the
   file length produce an empty mapping without any syscall. Flushing
   it with `(0, 0)` succeeds; any other range is an error.
@@ -2466,7 +2502,8 @@ space.
 
 Access through `Deref` is a pointer and a length: no allocation, no
 lock, no syscall. Creating and releasing a mapping costs the same or
-less than `memmap2` (criterion medians, `benches/raw_vs_memmap2.rs`):
+less than `memmap2` (criterion medians, taken when 1.1.0 replaced it; the
+benchmark, `benches/raw_vs_memmap2.rs`, is in the history at `3733c81`):
 
 | Operation | Windows 11 `memmap2` | Windows 11 `raw` | Linux (WSL2) `memmap2` | Linux (WSL2) `raw` |
 |-----------|---------------------:|-----------------:|-----------------------:|-------------------:|
@@ -2552,7 +2589,7 @@ We expose only safe public APIs (plus the documented `unsafe fn` escape hatches)
 - No other writer may modify or truncate the file while it is mapped: not another process, and not `std::fs` writes or `File::set_len` on the same file in this process. A changed byte behind a live borrow is undefined behaviour; a truncation raises `SIGBUS` on Unix. Prefer the copying reads (`read_into`, `reader()`) for files other processes may write.
 - Since 1.2.0 the crate refuses, with `InvalidMode`, a second mapping of a file in this process that could change or truncate the bytes behind the first one's borrows: a `ReadWrite` mapping next to any other, a `ReadOnly` / `CopyOnWrite` mapping next to a `ReadWrite` one, `create_rw` / `create_mmap` on a mapped file, and `write_mmap` while the file is mapped. The check uses the file's identity, not its path. A shrinking `resize` is refused (`ResizeFailed`) while another mapping exists. Clone the handle instead; `MemoryMappedFileBuilder::allow_aliasing` (`unsafe`) opts out.
 - Since 1.2.0 new file space is reserved on create and on a growing `resize` (`fallocate` on Linux and Android, `F_PREALLOCATE` on macOS; NTFS allocates on extend, so Windows files are never sparse here). A full disk is then an `Io` error from those calls instead of a `SIGBUS` on a later write. `MemoryMappedFileBuilder::sparse(true)` keeps the old sparse behaviour and its `SIGBUS` exposure.
-- `as_slice_mut()` is only allowed in `ReadWrite` mode.
+- `as_slice_mut()` is only allowed on `ReadWrite` and writable `CopyOnWrite` mappings.
 - Raw pointers from `as_ptr()` / `as_mut_ptr()` are invalidated by `resize()`.
 - A `MappedSlice` and an atomic view of the same bytes cannot be alive together: since 1.1.0 the second one is refused with `InvalidMode` (see [Atomic and plain views](#atomic-and-plain-views)). Copying reads (`read_into`, `read_bytes`, `MmapReader`) are never refused and read atomic bytes with atomic loads.
 
@@ -2578,7 +2615,7 @@ See [SAFETY.md](SAFETY.md) for the full locking model.
 
 ### Flushing Behavior
 - `schedule_flush()` / `schedule_flush_range()` (1.1) start write-back and return without waiting; they are not durable.
-- `flush()` / `flush_range()` are synchronous: `msync(MS_SYNC)` on Unix, `FlushViewOfFile` + `FlushFileBuffers` on Windows. Since 1.2.0 `flush()` runs its slow part without the mapping lock on Linux (`fdatasync`, which is what `msync(MS_SYNC)` does for a shared file mapping there) and on Windows (`FlushFileBuffers`), so writers are not stalled. On macOS, `msync` does not issue `F_FULLFSYNC`; call `File::sync_all` on a separate handle if you need the drive cache flushed too.
+- `flush()` / `flush_range()` are synchronous: `msync(MS_SYNC)` on Unix, `FlushViewOfFile` + `FlushFileBuffers` on Windows. Since 1.2.0 `flush()` runs its slow part without the mapping lock on Linux (`fdatasync`, which is what `msync(MS_SYNC)` does for a shared file mapping there) and on Windows (`FlushFileBuffers`), so writers are not stalled. On macOS, `fsync` follows the `msync` since 1.4.0, because `msync` alone hides a full volume. Neither issues `F_FULLFSYNC`; call `File::sync_all` on a separate handle if you need the drive cache flushed too.
 - Visibility is not durability: other mappings and `std::fs` readers of the same file see writes at once through the page cache. Flushing is what makes them survive a crash.
 - Async helpers flush after each async write.
 
@@ -2635,14 +2672,15 @@ let db = MemoryMappedFile::create_rw("database.bin", 1024 * 1024)?;
 // Advise random access pattern
 db.advise(0, 1024 * 1024, MmapAdvice::Random)?;
 
-// Use atomic counter for record count
-let record_count = db.atomic_u64(0)?;
-record_count.store(0, Ordering::SeqCst);
+// Use atomic counter for record count. The view is dropped at the end
+// of the statement: a write on this thread while it is alive would
+// deadlock.
+db.atomic_u64(0)?.store(0, Ordering::SeqCst);
 
 // Write records starting at offset 64
 let record_data = b"First record";
 db.update_region(64, record_data)?;
-record_count.fetch_add(1, Ordering::SeqCst);
+db.atomic_u64(0)?.fetch_add(1, Ordering::SeqCst);
 
 db.flush()?;
 ```
@@ -2672,10 +2710,10 @@ use mmap_io::MemoryMappedFile;
 
 let log = MemoryMappedFile::open_ro("app.log")?;
 
-// Process log file line by line using chunks
+// Process the log file in chunks (for lines, use `log.reader().lines()`)
 for chunk in log.chunks(4096) {
-    let data = chunk?;
-    // Process lines in chunk...
+    let data: &[u8] = &chunk;
+    // Process the bytes in data...
 }
 ```
 
@@ -2718,7 +2756,10 @@ for handle in handles {
 <br><br>
 
 ## Version History
-- **1.2.0**: Soundness: a process-wide registry of mappings by file identity refuses a second mapping, `write_mmap`, `create_mmap`, `create_rw` truncation or shrinking `resize` that could change or truncate bytes behind another mapping's borrows (`InvalidMode` / `ResizeFailed`); `MemoryMappedFileBuilder::allow_aliasing` (`unsafe`) opts out. Disk space is reserved on create and grow (`fallocate` / `F_PREALLOCATE`), so a full disk is an error instead of `SIGBUS`; `MemoryMappedFileBuilder::sparse` opts out. `unmap()` no longer fails spuriously under `EveryMillis`, and dropping the last handle joins the flusher. `flush()` no longer holds the lock during the device flush on Linux and Windows. An empty file on a writable path and a missing builder size are `Io(InvalidInput)` (were `ResizeFailed`). Docs: Windows files are not sparse; iterators register each item only. No API removed.- **1.1.0**: memmap2 replaced by the in-house `mmap_io::raw` layer (plus `populate`, `huge`, `advise`, `lock`, `make_read_only` / `make_mut`). Soundness: run-time exclusion of atomic and plain views of the same bytes; iterator items, stale-length validation, resize truncation, `Send` impls. New: `try_as_slice` / `try_as_slice_mut` / `try_update_region` (also on `AnonymousMmap`), opt-in writable `CopyOnWrite` (`open_cow_writable`, builder `cow_writable`, `is_cow_writable`; default COW unchanged from 1.0), `schedule_flush` / `schedule_flush_range`, atomic views and `with_huge_pages` / `is_hugepage_backed` on `AnonymousMmap`, `BufRead` for `MmapReader`, builder `create_new`, `FnMut` watch callbacks. `flush()` always flushes durably. No API breaks vs 1.0.0.
+- **1.4.0**: Fixes from a second full audit: an open that races with a resize no longer maps past the end of the file (1.3.0), a lost create race no longer deletes the file, `flush()` reports a full volume on macOS, and more; concurrent reads of one read-write mapping scale with threads. No API changes.
+- **1.3.0**: A failed flush stays failed: every later flush of the mapping returns `FlushFailed` until `clear_flush_error()`. `copy_mmap` refuses a mapped destination. Read-only accessors are inlined, an open asks for the file's metadata once, `update_region` does one atomic update fewer. Deprecated for 2.0: `current_len`, `TouchHint::Lazy`, `FlushPolicy::Manual`, `copy_mmap`, `delete_mmap`. Licensed under MIT OR Apache-2.0. No API removed.
+- **1.2.0**: Soundness: a process-wide registry of mappings by file identity refuses a second mapping, `write_mmap`, `create_mmap`, `create_rw` truncation or shrinking `resize` that could change or truncate bytes behind another mapping's borrows (`InvalidMode` / `ResizeFailed`); `MemoryMappedFileBuilder::allow_aliasing` (`unsafe`) opts out. Disk space is reserved on create and grow (`fallocate` / `F_PREALLOCATE`), so a full disk is an error instead of `SIGBUS`; `MemoryMappedFileBuilder::sparse` opts out. `unmap()` no longer fails spuriously under `EveryMillis`, and dropping the last handle joins the flusher. `flush()` no longer holds the lock during the device flush on Linux and Windows. An empty file on a writable path and a missing builder size are `Io(InvalidInput)` (were `ResizeFailed`). Docs: Windows files are not sparse; iterators register each item only. No API removed.
+- **1.1.0**: memmap2 replaced by the in-house `mmap_io::raw` layer (plus `populate`, `huge`, `advise`, `lock`, `make_read_only` / `make_mut`). Soundness: run-time exclusion of atomic and plain views of the same bytes; iterator items, stale-length validation, resize truncation, `Send` impls. New: `try_as_slice` / `try_as_slice_mut` / `try_update_region` (also on `AnonymousMmap`), opt-in writable `CopyOnWrite` (`open_cow_writable`, builder `cow_writable`, `is_cow_writable`; default COW unchanged from 1.0), `schedule_flush` / `schedule_flush_range`, atomic views and `with_huge_pages` / `is_hugepage_backed` on `AnonymousMmap`, `BufRead` for `MmapReader`, builder `create_new`, `FnMut` watch callbacks. `flush()` always flushes durably. No API breaks vs 1.0.0.
 - **1.0.0**: Stable release. New surface: `AnonymousMmap` (process-local file-less mappings), `is_hugepage_backed()` runtime introspection, multi-process IPC integration test, sparse-file documentation. Doc-completeness pass: every `Result`-returning public method documents `# Errors`; every panicking method documents `# Panics`. `cargo public-api` snapshot committed and enforced via CI; `cargo-semver-checks` becomes a hard gate against unintended breaks. No API breaks vs 0.9.11.
 - **0.9.11**: Patch release. Compat shims for the 0.9.7 semver violation (`as_slice_bytes`, `for_each_mut_legacy`). Runtime-agnostic async via `blocking` crate (smol/tokio/async-std all work). New `bytes::Bytes` integration (`feature = "bytes"`), `io::Read`+`io::Seek` cursor (`mmap.reader()`), and `AsFd`/`AsRawFd` (Unix) + `AsHandle`/`AsRawHandle` (Windows) trait impls.
 - **0.9.10**: Pre-1.0 stabilization (Lockdown). Audit D1, D7, D8, R1-R7, D5 closed. Ten focused examples, `cargo-fuzz` scaffold, `docs/PERFORMANCE.md` with measured numbers, `cargo-audit` + `cargo-semver-checks` CI workflows, bench-regression hard gate. MSRV held at Rust 1.75.
@@ -2753,9 +2794,9 @@ View the [CHANGELOG](../CHANGELOG.md).
     <br>
     <h2>LICENSE</h2>
     <p>
-        Licensed under the <b>Apache License</b>, <b>Version 2.0</b>. 
+        Licensed under either the <b>Apache License, Version 2.0</b> or the <b>MIT license</b>, at your option.
         <br>
-        See <b><a href="../LICENSE">LICENSE</a></b> file for details.
+        See <b><a href="../LICENSE-APACHE">LICENSE-APACHE</a></b> and <b><a href="../LICENSE-MIT">LICENSE-MIT</a></b>.
     </p>
 </div>
 

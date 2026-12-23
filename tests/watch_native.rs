@@ -219,3 +219,99 @@ fn watch_removed_event_terminates_dispatcher() {
 
     drop(handle);
 }
+
+/// Deleting the file while its mapping is alive is a removal. On Linux
+/// the watch follows the inode, which the mapping keeps alive, and up to
+/// 1.3.0 the callback only ever got `Metadata`.
+#[cfg(target_os = "linux")]
+#[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+#[test]
+fn removing_or_replacing_a_mapped_file_is_reported_as_removed() {
+    use mmap_io::watch::ChangeKind;
+    for replace in [false, true] {
+        let path = tmp_path("mapped");
+        let mmap = create_mmap(&path, 64).expect("create");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = mmap
+            .watch(move |e| tx.send(e.kind).unwrap_or(()))
+            .expect("watch");
+        // A plain metadata change is still reported as one.
+        let mut perms = fs::metadata(&path).expect("metadata").permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms).expect("chmod");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(ChangeKind::Metadata)
+        );
+        if replace {
+            let new = path.sibling("new.bin");
+            fs::write(&new, b"replacement").expect("write new");
+            fs::rename(&new, &path).expect("rename over");
+        } else {
+            fs::remove_file(&path).expect("remove");
+        }
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(ChangeKind::Removed),
+            "replace: {replace}"
+        );
+        assert!(wait_until(Duration::from_secs(5), || !handle.is_active()));
+        drop(mmap);
+    }
+}
+
+/// Windows file names are not case sensitive, but the event backend
+/// compares them exactly: up to 1.3.0 a watch through another spelling of
+/// the name never reported anything.
+#[cfg(windows)]
+#[test]
+fn a_watch_through_another_spelling_of_the_name_works() {
+    let path = tmp_path("spelling.bin");
+    fs::write(&path, [0u8; 64]).expect("create");
+    let name = path.file_name().expect("name").to_str().expect("utf-8");
+    let other = path.with_file_name(name.to_uppercase());
+    assert_ne!(other.as_os_str(), path.as_os_str());
+    let mmap = mmap_io::MemoryMappedFile::open_ro(&other).expect("open");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _handle = mmap
+        .watch(move |e| tx.send(e.kind).unwrap_or(()))
+        .expect("watch");
+    thread::sleep(Duration::from_millis(200));
+    write_external(&path, b"modified");
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("no event for a change of the watched file");
+}
+
+/// Once the handle is dropped no further callback runs, not even for
+/// events that were queued before the drop.
+#[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+#[test]
+fn dropping_the_handle_in_a_callback_stops_queued_events() {
+    use mmap_io::watch::WatchHandle;
+    use std::sync::Mutex;
+    let path = tmp_path("stop");
+    let mmap = create_mmap(&path, 64).expect("create");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let slot: Arc<Mutex<Option<WatchHandle>>> = Arc::default();
+    let handle = {
+        let (calls, slot) = (Arc::clone(&calls), Arc::clone(&slot));
+        mmap.watch(move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            // Let more events queue up, then stop the watch.
+            thread::sleep(Duration::from_millis(600));
+            drop(slot.lock().expect("lock").take());
+        })
+        .expect("watch")
+    };
+    *slot.lock().expect("lock") = Some(handle);
+    thread::sleep(Duration::from_millis(200));
+    for _ in 0..5 {
+        write_external(&path, b"modified");
+        thread::sleep(Duration::from_millis(60));
+    }
+    assert!(wait_until(Duration::from_secs(5), || {
+        calls.load(Ordering::SeqCst) > 0 && slot.lock().expect("lock").is_none()
+    }));
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "callbacks after the drop");
+}

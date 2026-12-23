@@ -318,6 +318,32 @@ pub(crate) unsafe fn flush(
     }
 }
 
+/// `fsync(2)` on a file whose mapping was just flushed.
+///
+/// On macOS `msync(MS_SYNC)` returns 0 even if the pages could not be
+/// written because the volume is full; `fsync` on the file reports it.
+/// This is the plain `fsync`, as strong as `msync`: `File::sync_data`
+/// and `File::sync_all` issue `F_FULLFSYNC` there, which also empties
+/// the drive's write cache and is much slower.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) fn fsync(file: &std::fs::File) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    loop {
+        // SAFETY: `fsync` takes a file descriptor and touches no caller
+        // memory. `file` owns the descriptor and is borrowed for the
+        // call.
+        // Reference: `man 2 fsync` (macOS).
+        if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
 /// Change the protection of a whole OS mapping.
 ///
 /// # Safety

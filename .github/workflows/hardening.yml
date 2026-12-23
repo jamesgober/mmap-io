@@ -1,8 +1,8 @@
 name: Hardening
 
 # Checks beyond the main test matrix in ci.yml: Miri over the pure
-# logic, a short run of every fuzz target, the test suite on 32-bit
-# targets, the full-disk regression test on a 1 MiB file system,
+# logic, loom models of the lock-free code, a short run of every fuzz target, the test suite on 32-bit
+# targets, the full-disk regression tests (1 MiB tmpfs, APFS image),
 # ThreadSanitizer over the concurrency tests, AddressSanitizer over
 # the unit and integration tests, and (on a schedule or on demand)
 # the long-running soak tests.
@@ -57,6 +57,31 @@ jobs:
 
       - name: Miri (all features)
         run: cargo miri test --all-features --lib --tests
+
+  # Loom runs the models of the mapping lock (src/map_lock.rs) and the
+  # view slots (src/view_slots.rs) through every interleaving with up
+  # to 3 preemptions. Debug assertions stay on: the lock checks its
+  # invariant with one. The count guards against a filter that matches
+  # nothing.
+  loom:
+    name: loom
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: --cfg mmap_io_loom -C debug-assertions=on
+      LOOM_MAX_PREEMPTIONS: 3
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Loom models
+        run: |
+          count=$(cargo test --release --lib loom_tests -- --list | grep -c ': test$')
+          echo "$count models"
+          test "$count" -ge 13
+          cargo test --release --lib loom_tests
 
   # A short libFuzzer run per target catches harness rot and shallow
   # crashes on every PR. Long runs stay manual (see fuzz/README.md).
@@ -161,6 +186,48 @@ jobs:
           grep -q "test result: ok. 1 passed" full-disk.log
           if grep -q "skipped" full-disk.log; then
             echo "the full-disk test was skipped" >&2
+            exit 1
+          fi
+
+      - name: Mount a tmpfs with huge pages
+        run: |
+          sudo mkdir -p /mnt/mmap-io-huge
+          sudo mount -t tmpfs -o "size=64m,huge=always,uid=$(id -u),gid=$(id -g)" tmpfs /mnt/mmap-io-huge
+          grep mmap-io-huge /proc/mounts
+
+      - name: Huge pages of a tmpfs file are reported
+        env:
+          MMAP_IO_HUGE_FS: /mnt/mmap-io-huge
+        run: |
+          cargo test --features hugepages --test hugepages tmpfs_huge_pages_are_reported -- --exact --nocapture 2>&1 | tee huge.log
+          grep -q "test result: ok. 1 passed" huge.log
+          if grep -q "skipped" huge.log; then
+            echo "the huge-page test was skipped" >&2
+            exit 1
+          fi
+
+  # The same promise on macOS, where a full volume does not raise SIGBUS
+  # but loses the data: the tests fill a small APFS disk image and write
+  # through a mapping on it. The main matrix skips them. The job fails
+  # if they did not run.
+  full-disk-macos:
+    name: full disk (APFS image)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Mappings on a full APFS volume
+        env:
+          MMAP_IO_DISK_IMAGES: 1
+        run: |
+          cargo test --test macos_full_disk -- --nocapture --test-threads=1 2>&1 | tee full-disk.log
+          grep -Eq "test result: ok. [1-9][0-9]* passed" full-disk.log
+          if grep -q "skipped" full-disk.log; then
+            echo "a full-disk test was skipped" >&2
             exit 1
           fi
 
