@@ -395,7 +395,15 @@ fn flush_rw_inner(inner: &Inner, lock: &MapLock<RawMmapMut>) -> Result<()> {
         drop(guard);
         started.and_then(|()| inner.file.sync_data())
     };
-    #[cfg(not(any(target_os = "linux", windows)))]
+    // `msync` hides a full volume; `fsync`, which needs no guard, does
+    // not (see `raw::fsync`).
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let result = {
+        let written = guard.flush();
+        drop(guard);
+        written.and_then(|()| crate::raw::fsync(&inner.file))
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", windows)))]
     let result = guard.flush();
     if let Err(e) = result {
         inner
@@ -1317,8 +1325,10 @@ impl MemoryMappedFile {
     ///
     /// - **Linux / Unix**: `msync(MS_SYNC)` over the whole mapping.
     ///   On Linux this writes the dirty pages and the metadata needed
-    ///   to read them back (`fdatasync` semantics). On macOS `msync`
-    ///   does not issue `F_FULLFSYNC`, so the drive's own write cache
+    ///   to read them back (`fdatasync` semantics). On macOS an `fsync`
+    ///   on the file follows since 1.4.0, because `msync` alone returns
+    ///   success when the volume is full and the data was not written.
+    ///   Neither issues `F_FULLFSYNC`, so the drive's own write cache
     ///   may still hold the data.
     /// - **Windows**: `FlushViewOfFile` followed by `FlushFileBuffers`
     ///   on the file handle, which waits for the data to reach the
@@ -1330,7 +1340,7 @@ impl MemoryMappedFile {
     /// Windows (`FlushFileBuffers`; `FlushViewOfFile` still runs under
     /// the read lock), so writers are not stalled while the device
     /// catches up. On macOS and other Unix the read lock is held through
-    /// `msync`, and writers wait for the flush to finish. Bytes written
+    /// `msync`, and writers wait for it to finish. Bytes written
     /// while the flush runs may or may not be included; they stay
     /// counted in [`pending_bytes`](Self::pending_bytes) either way.
     ///
@@ -1434,6 +1444,8 @@ impl MemoryMappedFile {
     /// - Windows: `FlushViewOfFile` needs the view, so it runs under the
     ///   read guard; `FlushFileBuffers` (`File::sync_data`), which waits
     ///   for the device, runs after the guard is released.
+    /// - macOS and iOS: `msync(MS_SYNC)` under the read guard, then
+    ///   `fsync` on the file without it, which reports a full volume.
     /// - Other Unix: `msync(MS_SYNC)` under the read guard, as before.
     fn flush_rw(&self, lock: &MapLock<RawMmapMut>) -> Result<()> {
         flush_rw_inner(&self.inner, lock)
@@ -1525,9 +1537,14 @@ impl MemoryMappedFile {
                 {
                     return Err(self.inner.record_flush_error(e.to_string()));
                 }
-                guard
-                    .flush_range(start, end - start)
-                    .map_err(|e| self.inner.record_flush_error(e.to_string()))
+                let result = guard.flush_range(start, end - start);
+                // As in `flush_rw_inner`.
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                let result = {
+                    drop(guard);
+                    result.and_then(|()| crate::raw::fsync(&self.inner.file))
+                };
+                result.map_err(|e| self.inner.record_flush_error(e.to_string()))
             }
         }
     }

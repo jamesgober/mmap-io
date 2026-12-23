@@ -130,7 +130,7 @@ mmap-io = { version = "1", default-features = false, features = ["locking"] }
 
 ## Flush Policy
 
-`mmap.flush()` on a ReadWrite mapping always writes dirty pages back and waits for the OS to report them written: `msync(MS_SYNC)` on Unix, `FlushViewOfFile` + `FlushFileBuffers` on Windows. (On macOS, `msync` does not issue `F_FULLFSYNC`, so the drive's own cache may still hold the data.) `flush_range(offset, len)` does the same for one range. Expect milliseconds, not nanoseconds; see [docs/PERFORMANCE.md](./docs/PERFORMANCE.md).
+`mmap.flush()` on a ReadWrite mapping always writes dirty pages back and waits for the OS to report them written: `msync(MS_SYNC)` on Unix, `FlushViewOfFile` + `FlushFileBuffers` on Windows. (On macOS an `fsync` follows, because `msync` alone hides a full volume. Neither issues `F_FULLFSYNC`, so the drive's own cache may still hold the data.) `flush_range(offset, len)` does the same for one range. Expect milliseconds, not nanoseconds; see [docs/PERFORMANCE.md](./docs/PERFORMANCE.md).
 
 `FlushPolicy` only decides when the crate flushes *for you*, letting you trade durability for throughput:
 
