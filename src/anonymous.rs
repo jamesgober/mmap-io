@@ -1,11 +1,10 @@
 //! Anonymous (file-less) memory mappings.
 //!
 //! [`AnonymousMmap`] is a process-local, RW memory region with no
-//! backing file. Useful for scratch buffers shared between threads,
-//! large temporary allocations that should bypass the heap, or as the
-//! kernel-side substrate for fd-passing IPC patterns (where the
-//! anonymous mapping's fd is shared with a child process; not exposed
-//! here at 1.0 because the fd-passing surface is platform-specific).
+//! backing file. Useful for scratch buffers shared between threads and
+//! for large temporary allocations that should bypass the heap. It has
+//! no descriptor and is private to the process: a forked child gets a
+//! copy, not the same memory.
 //!
 //! For shared memory between cooperating processes on the same host,
 //! the cross-platform pattern is a file-backed mapping where both

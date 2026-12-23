@@ -115,12 +115,8 @@ pub fn align_up(value: u64, alignment: u64) -> u64 {
 /// Ensure the requested [offset, offset+len) range is within [0, total).
 /// Returns `Ok(())` if valid; otherwise an `OutOfBounds` error.
 ///
-/// This function is called from every bounds-checked public method in
-/// the crate (`as_slice`, `as_slice_mut`, `read_into`, `update_region`,
-/// `flush_range`, `touch_pages_range`, `prefetch_range`, advise, lock,
-/// segment access). It is marked `#[inline]` so the compiler can fuse
-/// the check into the calling stack frame and avoid a function-call
-/// boundary on the hot path.
+/// For calls that need only the check (`prefetch_range`). Accessors that
+/// go on to index the mapping use [`slice_range`].
 ///
 /// # Errors
 ///

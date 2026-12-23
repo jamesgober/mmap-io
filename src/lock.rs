@@ -11,6 +11,9 @@ impl MemoryMappedFile {
     /// Locked pages count against system limits. The range is widened
     /// down to a page boundary (the kernel works in whole pages).
     ///
+    /// [`resize`](Self::resize) maps the file anew, and the new mapping is
+    /// not locked: lock it again after a resize.
+    ///
     /// # Platform-specific behavior
     ///
     /// - **Unix**: Uses `mlock` system call

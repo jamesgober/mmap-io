@@ -100,6 +100,8 @@ The time is the storage round-trip, not the byte count: the kernel flushes whole
 
 ## Cost of the atomic / plain view check (1.1)
 
+This section measures 1.1 to 1.3. After 1.3.0 the registry's locks were replaced by lock-free slots; see the CHANGELOG for the new numbers.
+
 Since 1.1 a plain view (`MappedSlice` from `as_slice`, an iterator item) and an atomic view of the same bytes cannot coexist (see `docs/SAFETY.md`, category 9). With the `atomic` feature enabled, every plain view of a `ReadWrite` / writable `CopyOnWrite` mapping registers its byte range for its lifetime, and copying reads (`read_into`) hold the registry's read lock during the copy. Without the `atomic` feature the check compiles to nothing. `ReadOnly` and default (read-only) `CopyOnWrite` mappings are never affected.
 
 Per-operation cost on a 16 MiB `ReadWrite` mapping, hot cache (a tight loop of 5 million calls at 64 offsets, `--release`; the criterion group `rw_views` measures the same operations at random offsets, where cache misses dominate):
@@ -136,7 +138,7 @@ Each cell is Windows / Linux. "Before" is the 1.1 branch just before the check w
 | 4       | 370 µs    | 9.2 ns |
 | 8       | 694 µs    | 8.7 ns |
 
-All threads contend on the same cache line, so the cache-coherence protocol serialises the writes. Spread your counters across separate cache lines if you need higher throughput. Atomic views require a ReadWrite mapping.
+All threads contend on the same cache line, so the cache-coherence protocol serialises the writes. Spread your counters across separate cache lines if you need higher throughput. Atomic views require a `ReadWrite`, writable `CopyOnWrite` or anonymous mapping.
 
 ## Sequential writes under different flush policies
 
@@ -145,7 +147,7 @@ All threads contend on the same cache line, so the cache-coherence protocol seri
 | Policy                  | 1.0 Windows | 1.1 Windows | 1.0 Linux | 1.1 Linux (WSL2) | Notes |
 |-------------------------|-------------|-------------|-----------|------------------|-------|
 | `Manual`                | 56 µs       | 52 µs       | 53 µs     | 57 µs            | No syscalls in the write loop |
-| `EveryMillis(10)`       | 71 µs       | 58 µs       | 55 µs     | 80 µs            | Background thread flushes every 10 ms; on Linux each flush now holds the read lock for a synchronous `msync`, which writers wait for |
+| `EveryMillis(10)`       | 71 µs       | 58 µs       | 55 µs     | 80 µs            | Background thread flushes every 10 ms; in 1.1 each flush on Linux held the read lock for a synchronous `msync`, which writers waited for; since 1.2 it does not |
 | `EveryBytes(64 KiB)`    | 19 ms       | 19.6 ms     | 62 µs     | **58 ms**        | 64 synchronous flushes (one per write) |
 
 `EveryBytes(64 KiB)` flushes after every 64 KiB write. On Windows it was already synchronous in 1.0 (the counter was non-zero, so memmap2's flush ran); on Linux 1.0 used `msync(MS_ASYNC)`, which is why its 62 µs was not a durable flush. If you need bounded-by-bytes durability, prefer a larger threshold (1 MiB+) so each flush covers more writes.
@@ -184,4 +186,4 @@ cargo install critcmp
 critcmp mine your-branch
 ```
 
-CI runs the full bench suite on every push to `main` and PR, uploads the criterion results as a build artifact, and compares the PR head against the merge-base on the same runner. A regression of more than 10% on any benchmark (the REPS.md limit) fails the check. See `.github/workflows/bench-regression.yml`.
+CI runs the full bench suite on every push to `main` and PR, uploads the criterion results as a build artifact, and compares the PR head against the merge-base on the same runner. It measures both three times, alternating; a benchmark that is more than 10% slower in all three rounds (the REPS.md limit; 50% for the benchmarks that wait for the disk) fails the check. See `.github/workflows/bench-regression.yml`.

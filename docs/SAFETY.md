@@ -35,12 +35,12 @@ The `mmap_io::raw` tier adds `unsafe fn` file-backed constructors
 
 ### Which mappings are locked
 
-- **ReadWrite** mappings live in `MapVariant::Rw(RwLock<RawMmapMut>)`
-  (a `parking_lot::RwLock`). `resize()` replaces the `RawMmapMut`, so
+- **ReadWrite** mappings live in `MapVariant::Rw(MapLock<RawMmapMut>)`
+  (the reader-writer lock in `src/map_lock.rs`). `resize()` replaces the `RawMmapMut`, so
   any access to the mapped bytes must hold a guard on this lock.
 - **Writable CopyOnWrite** mappings (opt-in since 1.1:
   `open_cow_writable`, builder `cow_writable(true)`) live in
-  `MapVariant::Cow(RwLock<RawMmapMut>)`, a private `map_copy` mapping.
+  `MapVariant::Cow(MapLock<RawMmapMut>)`, a private `map_copy` mapping.
   They are never resized, but they are written, so every access takes
   the same guards as `ReadWrite`.
 - **ReadOnly** mappings, and **CopyOnWrite** mappings without the
