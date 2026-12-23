@@ -243,16 +243,24 @@ fn invalid_input(msg: &'static str) -> MmapIoError {
 
 /// Set `file` to `new_len` bytes and, unless `sparse`, reserve disk
 /// blocks for the bytes past `old_len` (see `crate::prealloc`). On a
-/// failed reservation the file is put back to `old_len`.
+/// failure the file is put back to `old_len`.
 fn extend_file(file: &File, old_len: u64, new_len: u64, sparse: bool) -> std::io::Result<()> {
-    file.set_len(new_len)?;
-    if !sparse && new_len > old_len {
-        if let Err(e) = crate::prealloc::reserve(file, old_len, new_len - old_len) {
-            let _ = file.set_len(old_len);
-            return Err(e);
-        }
+    use crate::prealloc::{reserve, RESERVE_BEFORE_SET_LEN};
+
+    if sparse || new_len <= old_len {
+        return file.set_len(new_len);
     }
-    Ok(())
+    let grow = new_len - old_len;
+    let extended = if RESERVE_BEFORE_SET_LEN {
+        reserve(file, old_len, grow).and_then(|_| file.set_len(new_len))
+    } else {
+        file.set_len(new_len)
+            .and_then(|()| reserve(file, old_len, grow).map(|_| ()))
+    };
+    if extended.is_err() {
+        let _ = file.set_len(old_len);
+    }
+    extended
 }
 
 /// A file opened for a new `ReadWrite` mapping, sized and registered,

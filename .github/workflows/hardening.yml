@@ -2,7 +2,7 @@ name: Hardening
 
 # Checks beyond the main test matrix in ci.yml: Miri over the pure
 # logic, loom models of the lock-free code, a short run of every fuzz target, the test suite on 32-bit
-# targets, the full-disk regression test on a 1 MiB file system,
+# targets, the full-disk regression tests (1 MiB tmpfs, APFS image),
 # ThreadSanitizer over the concurrency tests, AddressSanitizer over
 # the unit and integration tests, and (on a schedule or on demand)
 # the long-running soak tests.
@@ -200,6 +200,31 @@ jobs:
           grep -q "test result: ok. 1 passed" huge.log
           if grep -q "skipped" huge.log; then
             echo "the huge-page test was skipped" >&2
+            exit 1
+          fi
+
+  # The same promise on macOS, where a full volume does not raise SIGBUS
+  # but loses the data: the tests fill a small APFS disk image and write
+  # through a mapping on it. The main matrix skips them. The job fails
+  # if they did not run.
+  full-disk-macos:
+    name: full disk (APFS image)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Mappings on a full APFS volume
+        env:
+          MMAP_IO_DISK_IMAGES: 1
+        run: |
+          cargo test --test macos_full_disk -- --nocapture --test-threads=1 2>&1 | tee full-disk.log
+          grep -Eq "test result: ok. [1-9][0-9]* passed" full-disk.log
+          if grep -q "skipped" full-disk.log; then
+            echo "a full-disk test was skipped" >&2
             exit 1
           fi
 

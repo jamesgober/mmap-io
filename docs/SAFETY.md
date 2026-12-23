@@ -453,8 +453,9 @@ could conflict (category 1).
   system is full, because a page fault cannot return an error. Since
   1.2.0 `create_rw`, the builder's create paths and a growing `resize`
   reserve the blocks up front (`fallocate` on Linux and Android,
-  `F_PREALLOCATE` on macOS; NTFS allocates on extend), so a full disk
-  fails those calls instead. Still exposed: files built with
+  `F_PREALLOCATE` on macOS, where it only covers the file's own pages
+  since 1.4.0; NTFS allocates on extend), so a full
+  disk fails those calls instead. Still exposed: files built with
   `sparse(true)`, file systems without `fallocate` support, other Unix
   platforms, sparse files that already existed before they were
   opened, and holes punched by other programs.
