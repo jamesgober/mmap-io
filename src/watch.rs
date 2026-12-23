@@ -19,7 +19,9 @@ use crate::errors::{MmapIoError, Result};
 use crate::mmap::MemoryMappedFile;
 use notify::event::EventKind as NotifyKind;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
-use std::sync::mpsc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 
 /// Message delivered to the dispatcher thread.
@@ -43,9 +45,13 @@ enum Msg {
 pub enum ChangeKind {
     /// File content was modified (write, truncate, extend).
     Modified,
-    /// File metadata changed (permissions, ownership, timestamps).
+    /// File metadata changed (permissions, ownership, timestamps). Not
+    /// reported on Windows, where the backend does not say what changed
+    /// and every change is `Modified`.
     Metadata,
-    /// File was removed or renamed away from the watched path.
+    /// The file was removed, renamed away from the watched path, or
+    /// replaced there by another file (a rename over it). The watch ends
+    /// with this event.
     Removed,
 }
 
@@ -83,6 +89,9 @@ pub struct WatchHandle {
     /// Used by `Drop` to tell the dispatcher to exit, independent of
     /// when the backend releases its own sender.
     shutdown: mpsc::Sender<Msg>,
+    /// Set by `Drop`: the dispatcher calls no callback after it, not even
+    /// for events queued ahead of the shutdown message.
+    stop: Arc<AtomicBool>,
     /// Dispatcher thread join handle.
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -92,6 +101,7 @@ impl Drop for WatchHandle {
         // Stop the OS subscription first so no new events are queued
         // behind the shutdown message.
         self.watcher.take();
+        self.stop.store(true, Ordering::Release);
         // Fails only if the dispatcher already exited (it stops after
         // a `Removed` event); nothing to do then.
         let _ = self.shutdown.send(Msg::Shutdown);
@@ -151,6 +161,119 @@ fn map_notify_kind(kind: &NotifyKind) -> Option<ChangeKind> {
     }
 }
 
+/// Whether `path` still names the file it named when the watch started.
+/// inotify follows the inode, and reports it as deleted only once nothing
+/// refers to it any more. The mapping does, so when a mapped file is
+/// removed or replaced, the only event is the metadata change of its link
+/// count.
+#[cfg(unix)]
+struct WatchedFile {
+    id: Option<(u64, u64)>,
+}
+
+#[cfg(unix)]
+impl WatchedFile {
+    fn id(path: &Path) -> std::io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path)?;
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    fn new(path: &Path) -> Self {
+        Self {
+            id: Self::id(path).ok(),
+        }
+    }
+
+    fn is_gone_from(&self, path: &Path) -> bool {
+        match Self::id(path) {
+            Ok(now) => self.id.is_some_and(|id| id != now),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+}
+
+/// Elsewhere removals are reported by path.
+#[cfg(not(unix))]
+struct WatchedFile;
+
+#[cfg(not(unix))]
+impl WatchedFile {
+    fn new(_: &Path) -> Self {
+        Self
+    }
+
+    fn is_gone_from(&self, _: &Path) -> bool {
+        false
+    }
+}
+
+/// `path` with its last component spelled as the directory has it.
+///
+/// Windows opens a file by any upper or lower case spelling of its name
+/// and by its short (8.3) name, but reports changes under the name in the
+/// directory, and `notify` drops every event whose name is not exactly
+/// the watched one.
+#[cfg(windows)]
+fn watchable_path(path: &Path) -> PathBuf {
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    /// `WIN32_FIND_DATAW` (minwinbase.h). The three `FILETIME`s are two
+    /// `DWORD`s each.
+    #[repr(C)]
+    struct FindData {
+        attributes: u32,
+        times: [u32; 6],
+        size: [u32; 2],
+        reserved: [u32; 2],
+        file_name: [u16; 260],
+        alternate_name: [u16; 14],
+    }
+
+    extern "system" {
+        fn FindFirstFileW(name: *const u16, data: *mut FindData) -> *mut c_void;
+        fn FindClose(find: *mut c_void) -> i32;
+    }
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return path.to_path_buf();
+    }
+    wide.push(0);
+    let mut data = FindData {
+        attributes: 0,
+        times: [0; 6],
+        size: [0; 2],
+        reserved: [0; 2],
+        file_name: [0; 260],
+        alternate_name: [0; 14],
+    };
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string and `data` a
+    // writable `WIN32_FIND_DATAW`; both live for the call, which only
+    // writes `data`. An existing file's name holds no wildcard, so the
+    // search matches that one file.
+    // Reference: https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findfirstfilew
+    let find = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    // INVALID_HANDLE_VALUE is -1.
+    if find as isize == -1 {
+        return path.to_path_buf();
+    }
+    // SAFETY: `find` is the open search handle returned above, closed
+    // once.
+    unsafe { FindClose(find) };
+    let len = data.file_name.iter().position(|&c| c == 0).unwrap_or(0);
+    if len == 0 {
+        return path.to_path_buf();
+    }
+    path.with_file_name(OsString::from_wide(&data.file_name[..len]))
+}
+
+#[cfg(not(windows))]
+fn watchable_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 impl MemoryMappedFile {
     /// Watch the backing file for changes using the OS-native event
     /// source.
@@ -158,6 +281,16 @@ impl MemoryMappedFile {
     /// The callback is invoked once per detected change on a
     /// dedicated dispatcher thread. Drop the returned [`WatchHandle`]
     /// to stop the watch and release the OS subscription.
+    ///
+    /// The watch is on [`path()`](Self::path), resolved when this is
+    /// called. For a mapping made with [`from_file`](Self::from_file) that
+    /// is the path the caller passed there, so pass the file's real path
+    /// if you want to watch it.
+    ///
+    /// When the file is removed or replaced at that path, the callback
+    /// gets [`ChangeKind::Removed`] and the watch ends; the mapping still
+    /// shows the old file. To follow the path, open it again and watch the
+    /// new mapping.
     ///
     /// Since 1.1.0 the callback may be `FnMut`: it runs only on the
     /// dispatcher thread, one call at a time, so it can keep mutable
@@ -231,7 +364,12 @@ impl MemoryMappedFile {
     where
         F: FnMut(ChangeEvent) + Send + 'static,
     {
-        let path = self.path().to_path_buf();
+        let path = watchable_path(self.path());
+        // Before the subscription, so a file replaced in between is
+        // reported as gone rather than missed.
+        let watched = WatchedFile::new(&path);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
         let (tx, rx) = mpsc::channel::<Msg>();
         let event_tx = tx.clone();
 
@@ -265,6 +403,9 @@ impl MemoryMappedFile {
                 // is enough.
                 let mut callback = callback;
                 while let Ok(msg) = rx.recv() {
+                    if stopped.load(Ordering::Acquire) {
+                        break;
+                    }
                     let res = match msg {
                         Msg::Shutdown => break,
                         Msg::Event(res) => res,
@@ -285,7 +426,10 @@ impl MemoryMappedFile {
                             continue;
                         }
                     };
-                    if let Some(kind) = map_notify_kind(&event.kind) {
+                    if let Some(mut kind) = map_notify_kind(&event.kind) {
+                        if kind == ChangeKind::Metadata && watched.is_gone_from(&path) {
+                            kind = ChangeKind::Removed;
+                        }
                         callback(ChangeEvent {
                             offset: None,
                             len: None,
@@ -307,6 +451,7 @@ impl MemoryMappedFile {
         Ok(WatchHandle {
             watcher: Some(watcher),
             shutdown: tx,
+            stop,
             thread: Some(thread),
         })
     }
