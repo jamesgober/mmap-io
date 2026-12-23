@@ -1979,8 +1979,8 @@ pub struct ChangeEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeKind {
     Modified,  // File content was modified
-    Metadata,  // File metadata changed
-    Removed,   // File was removed
+    Metadata,  // File metadata changed (not reported on Windows: Modified there)
+    Removed,   // File was removed, renamed away or replaced; the watch ends
 }
 ```
 <hr>
