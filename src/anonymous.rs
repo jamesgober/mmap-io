@@ -187,8 +187,11 @@ impl AnonymousMmap {
     pub fn is_hugepage_backed(&self) -> Option<bool> {
         #[cfg(target_os = "linux")]
         {
-            let base = RawMmapMut::as_ptr(&self.map.read()) as usize;
-            crate::mmap::smaps_hugepage_lookup(base)
+            let (base, len) = {
+                let map = self.map.read();
+                (RawMmapMut::as_ptr(&map) as usize, map.len())
+            };
+            crate::mmap::smaps_hugepage_lookup(base, len)
         }
         #[cfg(not(target_os = "linux"))]
         {

@@ -1455,7 +1455,7 @@ pub fn is_hugepage_backed(&self) -> Option<bool>
 - `Some(false)` if the mapping is backed by regular pages only.
 - `None` on non-Linux platforms, or when the status cannot be determined (e.g. `/proc/self/smaps` unreadable, no matching entry).
 
-On Linux, parses `/proc/self/smaps` and inspects the `AnonHugePages`, `Private_Hugetlb`, and `Shared_Hugetlb` fields of the entry containing the mapping's base address.
+On Linux, parses `/proc/self/smaps` and inspects the `AnonHugePages`, `ShmemPmdMapped` (tmpfs and shmem files), `FilePmdMapped` (other files), `Private_Hugetlb` and `Shared_Hugetlb` fields of the entries that cover the mapping. Before 1.4.0 the two `PmdMapped` fields were not read, so a file on a tmpfs with huge pages reported `Some(false)`.
 
 **Notes**: Treat `None` as "unknown", not as "definitely regular pages". The result reflects state at the moment of the call; the kernel may promote or demote pages over time (Transparent Huge Pages).
 
