@@ -116,6 +116,37 @@ enum LockError {
     Os(std::io::Error),
 }
 
+#[cfg(all(test, windows, feature = "locking"))]
+mod windows_unlock_tests {
+    use super::*;
+
+    extern "system" {
+        fn VirtualUnlock(address: *const std::ffi::c_void, size: usize) -> i32;
+    }
+
+    /// Unlocking a range that is only partly locked unlocks that part.
+    /// `VirtualUnlock` does nothing at all in that case, and up to 1.3.0
+    /// the call returned `Ok` with the pages still locked.
+    #[test]
+    fn unlocking_a_partly_locked_range_unlocks_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let page = page_size() as u64;
+        let map = MemoryMappedFile::create_rw(dir.path().join("l.bin"), 4 * page).expect("create");
+        for locked_page in 0..4 {
+            map.lock(locked_page * page, page).expect("lock");
+            map.unlock_all().expect("unlock_all");
+            let addr = map
+                .map_read()
+                .base_ptr()
+                .wrapping_add((locked_page * page) as usize);
+            // SAFETY: one page of the live mapping `map`; the call only
+            // changes pinning. It fails if the page is not locked.
+            let was_locked = unsafe { VirtualUnlock(addr.cast(), 1) } != 0;
+            assert!(!was_locked, "page {locked_page} is still locked");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
