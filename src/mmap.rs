@@ -534,7 +534,8 @@ impl MapVariant {
 /// ```
 ///
 /// Cloning this struct is cheap; it clones an Arc to the inner state.
-/// For read-write mappings, interior mutability is protected with an `RwLock`.
+/// For read-write mappings, interior mutability is protected with a
+/// reader-writer lock.
 pub struct MemoryMappedFile {
     pub(crate) inner: Arc<Inner>,
 }

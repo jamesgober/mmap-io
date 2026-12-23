@@ -1401,6 +1401,10 @@ impl RawMmapMut {
     /// without waiting for completion (`msync(MS_ASYNC)` on Unix,
     /// `FlushViewOfFile` on Windows). Not durable on return.
     ///
+    /// On Linux `msync(MS_ASYNC)` does nothing: the kernel writes modified
+    /// pages back on its own schedule either way. The managed
+    /// `MemoryMappedFile::schedule_flush` does start write-back there.
+    ///
     /// # Errors
     ///
     /// The OS error if the request fails.
