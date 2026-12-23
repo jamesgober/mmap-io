@@ -943,7 +943,7 @@ assert!(mmap.try_update_region(100, b"x")?);
 pub fn flush(&self) -> Result<()>
 ```
 
-**Description**: Writes all dirty pages back to the file and waits for the OS to report them written. On a ReadWrite mapping it always flushes, whatever `pending_bytes()` says (before 1.1 it skipped the flush when the counter was zero, which under the default policy was always). Per platform: on Linux `fdatasync` on the file (since 1.2; for a shared file mapping this is what `msync(MS_SYNC)` does, and it runs without the mapping lock); `msync(MS_SYNC)` on macOS and other Unix (on macOS this does not issue `F_FULLFSYNC`, so the drive cache may still hold data); `FlushViewOfFile` + `FlushFileBuffers` on Windows. Resets `pending_bytes()` to 0. No-op for ReadOnly and CopyOnWrite.
+**Description**: Writes all dirty pages back to the file and waits for the OS to report them written. On a ReadWrite mapping it always flushes, whatever `pending_bytes()` says (before 1.1 it skipped the flush when the counter was zero, which under the default policy was always). Per platform: on Linux `fdatasync` on the file (since 1.2; for a shared file mapping this is what `msync(MS_SYNC)` does, and it runs without the mapping lock); `msync(MS_SYNC)` on macOS and other Unix, followed on macOS by `fsync` on the file (since 1.4.0: `msync` alone returns success there when the volume is full and the data was not written; neither issues `F_FULLFSYNC`, so the drive cache may still hold data); `FlushViewOfFile` + `FlushFileBuffers` on Windows. Resets `pending_bytes()` to 0. No-op for ReadOnly and CopyOnWrite.
 
 **When a flush fails**: treat `FlushFailed` as possible data loss for everything written since the last successful flush, not as something to retry. On Linux a failed write-back is reported once to the next `fdatasync` / `msync` through each open file, and on most file systems the page is then marked clean although its data never reached the disk, so a second `flush()` usually returns `Ok` without writing anything. Other systems do not document what they guarantee after a failed flush; assume the same. Since 1.3.0 the mapping remembers the first failure: every later `flush`, `flush_range` and policy flush of it (and of its clones), including the `EveryMillis` background thread, returns `FlushFailed` without flushing until `clear_flush_error()` is called. Recover by rewriting the data from your own copy, calling `clear_flush_error()`, and flushing again; or by dropping the mapping, reopening the file and checking it. A device error while *reading* a mapped page cannot be returned at all: it is `SIGBUS` on Unix and `EXCEPTION_IN_PAGE_ERROR` on Windows.
 
@@ -1552,7 +1552,7 @@ Behavior:
 - EveryMillis(ms): a background thread wakes every `ms` milliseconds and flushes if `pending_bytes()` is non-zero. It is started by every builder path (`create`, `create_new`, `open`, `open_or_create`) and is stopped and joined when the last handle to the mapping drops. A failed background flush is stored: the next `flush()` returns it, and nothing is flushed until `clear_flush_error()` is called (since 1.3.0). Use `EveryMillis` to bound how much unflushed data piles up, not as a durability guarantee; where you must know the data is durable, call `flush()` yourself.
 
 Notes:
-- `flush()` is synchronous: `msync(MS_SYNC)` on Unix, `FlushViewOfFile` + `FlushFileBuffers` on Windows. macOS `msync` does not issue `F_FULLFSYNC`.
+- `flush()` is synchronous: `msync(MS_SYNC)` on Unix, `FlushViewOfFile` + `FlushFileBuffers` on Windows. On macOS `fsync` follows since 1.4.0, so that a full volume is an error; neither issues `F_FULLFSYNC`.
 - ReadOnly and COW mappings treat flush() as a no-op (writable COW writes stay in private pages by design).
 
 <hr>
@@ -2487,7 +2487,10 @@ space.
 - **Durability.** `FlushViewOfFile` alone does not wait for the disk;
   `flush` therefore also calls `FlushFileBuffers`. On macOS, `msync`
   and `fsync` do not force the drive's write cache; use
-  `F_FULLFSYNC` on the file when that matters.
+  `F_FULLFSYNC` on the file when that matters. macOS `msync` also
+  returns success when the volume is full and the pages were not
+  written: sync the file as well (`File::sync_all`) to see that error.
+  `MemoryMappedFile::flush` does so since 1.4.0.
 - **Empty windows.** An empty file, `len(0)`, or an offset equal to the
   file length produce an empty mapping without any syscall. Flushing
   it with `(0, 0)` succeeds; any other range is an error.
@@ -2612,7 +2615,7 @@ See [SAFETY.md](SAFETY.md) for the full locking model.
 
 ### Flushing Behavior
 - `schedule_flush()` / `schedule_flush_range()` (1.1) start write-back and return without waiting; they are not durable.
-- `flush()` / `flush_range()` are synchronous: `msync(MS_SYNC)` on Unix, `FlushViewOfFile` + `FlushFileBuffers` on Windows. Since 1.2.0 `flush()` runs its slow part without the mapping lock on Linux (`fdatasync`, which is what `msync(MS_SYNC)` does for a shared file mapping there) and on Windows (`FlushFileBuffers`), so writers are not stalled. On macOS, `msync` does not issue `F_FULLFSYNC`; call `File::sync_all` on a separate handle if you need the drive cache flushed too.
+- `flush()` / `flush_range()` are synchronous: `msync(MS_SYNC)` on Unix, `FlushViewOfFile` + `FlushFileBuffers` on Windows. Since 1.2.0 `flush()` runs its slow part without the mapping lock on Linux (`fdatasync`, which is what `msync(MS_SYNC)` does for a shared file mapping there) and on Windows (`FlushFileBuffers`), so writers are not stalled. On macOS, `fsync` follows the `msync` since 1.4.0, because `msync` alone hides a full volume. Neither issues `F_FULLFSYNC`; call `File::sync_all` on a separate handle if you need the drive cache flushed too.
 - Visibility is not durability: other mappings and `std::fs` readers of the same file see writes at once through the page cache. Flushing is what makes them survive a crash.
 - Async helpers flush after each async write.
 

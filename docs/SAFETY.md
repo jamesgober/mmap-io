@@ -370,7 +370,9 @@ The managed layer has no `unsafe` on the flush path. `flush()` and
 `flush_range()` call the raw layer, which issues `msync(MS_SYNC)` on
 Unix and `FlushViewOfFile` + `FlushFileBuffers` on Windows over a range
 validated by `range::flush_span`, while holding a read guard so the
-mapping cannot be replaced during the call.
+mapping cannot be replaced during the call. On macOS `raw::fsync` on the
+mapping's own file follows, because `msync` there returns success when
+the volume is full.
 
 `schedule_flush()` / `schedule_flush_range()` (1.1) hold the same read
 guard and validate the range the same way. On Linux they call
@@ -450,7 +452,9 @@ could conflict (category 1).
   race, like cross-process access.
 - **Sparse files on a full disk.** A write through a mapping into a
   page that has no disk block yet raises `SIGBUS` (Unix) when the file
-  system is full, because a page fault cannot return an error. Since
+  system is full, because a page fault cannot return an error. On macOS
+  (APFS) the write succeeds and the data is lost at write-back, which
+  `flush()` reports as an error since 1.4.0. Since
   1.2.0 `create_rw`, the builder's create paths and a growing `resize`
   reserve the blocks up front (`fallocate` on Linux and Android,
   `F_PREALLOCATE` on macOS, where it only covers the file's own pages

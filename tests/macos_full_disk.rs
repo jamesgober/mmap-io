@@ -144,3 +144,26 @@ fn growing_a_sparse_file_reserves_the_new_part() {
         .sync_all()
         .expect("sync_all");
 }
+
+/// `msync` returns 0 on macOS when the volume has no room for the pages;
+/// only `fsync` reports it. `flush` said `Ok` and the data was lost.
+#[test]
+fn flush_reports_a_full_volume() {
+    let Some(volume) = Volume::new() else { return };
+    let create = |name: &str| {
+        MemoryMappedFile::builder(volume.mount.join(name))
+            .size(16 * MIB)
+            .sparse(true)
+            .create()
+            .expect("create")
+    };
+    let (whole, part) = (create("whole.bin"), create("part.bin"));
+    volume.fill();
+    write_every_page(&whole);
+    write_every_page(&part);
+    let flushed = [whole.flush(), part.flush_range(4096, 15 * MIB)];
+    assert!(
+        flushed.iter().all(Result::is_err),
+        "[flush, flush_range] hid the full volume: {flushed:?}"
+    );
+}
