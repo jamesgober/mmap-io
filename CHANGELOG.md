@@ -7,10 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- **`is_hugepage_backed()` sees huge pages of file mappings.** It read only the `/proc/self/smaps` fields for anonymous memory and hugetlbfs, so a file on a tmpfs mounted with `huge=always`, the main case where `huge_pages(true)` has an effect, reported `Some(false)` while the kernel mapped it with huge pages. It now also reads `ShmemPmdMapped` and `FilePmdMapped`, and looks at every entry of a mapping that `advise` or `lock` on a part of it has split, not only the first.
-
 ### Performance
 
 - **Reads of one read-write mapping scale with threads.** Read-write mappings, writable copy-on-write mappings and `AnonymousMmap` now guard their bytes with a reader-biased lock (BRAVO, Dice and Kogan 2019) instead of `parking_lot::RwLock`, whose single reader count made concurrent reads of one mapping slower as threads were added. While no writer is active, each reader marks one of 64 per-lock slots on its own cache line. Measured on Linux (WSL2 6.18, Ubuntu 24.04, AMD Ryzen 9 9950X3D, rustc 1.95.0; new bench `rw_read_scaling`, 8-byte `read_into` at random offsets of one mapping, default features, three alternating rounds on a machine with other load): 82 to 90 M reads/s on 1 thread and 24 to 28 M/s on 16 before, 84 to 119 M/s and 669 to 828 M/s now. Single-thread, ns per call (minimum over 300 batches, medians of 5 alternating runs): `read_into` 8 B 9.60 -> 7.15, `as_slice` 64 B 9.12 -> 6.41, `update_region` 8 B 13.57 -> 13.78, `as_slice_mut` 64 B 18.33 -> 18.36; `read_into` of 4 KiB is 5% slower (28.31 -> 29.70). With the `atomic` feature, see the next entry. No API change.
