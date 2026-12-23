@@ -60,8 +60,9 @@ bytes = { version = "1", optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Model checking of the mapping lock: `RUSTFLAGS="--cfg mmap_io_loom" cargo test --release
-# --lib map_lock::loom_tests`. Never built otherwise.
+# Model checking of the mapping lock and the view slots:
+# `RUSTFLAGS="--cfg mmap_io_loom" cargo test --release --lib loom_tests` (CI: hardening.yml).
+# Never built otherwise.
 [target.'cfg(mmap_io_loom)'.dependencies]
 loom = "0.7"
 
