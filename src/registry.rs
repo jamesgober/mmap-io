@@ -27,6 +27,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// Identity of an open file, independent of the path used to open it.
@@ -69,6 +70,13 @@ fn table() -> MutexGuard<'static, Table> {
         // consistent table.
         .unwrap_or_else(PoisonError::into_inner)
 }
+
+/// How many write claims (on any file) have been released. Only the
+/// holder of a write claim changes a file's length, so a length read
+/// while this number stands still, and followed by a successful claim,
+/// is still the file's length (see [`Claim::acquire_with_len`]). Changed
+/// only while the table is locked.
+static WRITE_RELEASES: AtomicU64 = AtomicU64::new(0);
 
 /// Why a checked claim was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +129,15 @@ impl Claim {
     /// On Unix both come from one `fstat`, so a caller that needs the
     /// length does not ask the OS a second time.
     ///
+    /// The length is current as of the claim: no `MemoryMappedFile` of
+    /// this process has changed it since, and with a checked claim none
+    /// can while the claim is held. The identity is needed before the
+    /// claim can be taken, so the length is first read before it too, and
+    /// a writer may resize the file and go away in between. A writer that
+    /// is still there makes a checked claim fail; one that has gone has
+    /// moved [`WRITE_RELEASES`], and the length is then read again under
+    /// the claim.
+    ///
     /// # Errors
     ///
     /// The OS error if the file's identity or length cannot be read.
@@ -129,20 +146,32 @@ impl Claim {
         access: Access,
         checked: bool,
     ) -> io::Result<(Acquired, u64)> {
-        let (id, len) = file_id_and_len(file)?;
-        Ok((Self::register(id, access, checked), len))
+        // Acquire: a release this load sees happened, resizes included,
+        // before the length is read below.
+        let releases = WRITE_RELEASES.load(Ordering::Acquire);
+        let (id, mut len) = file_id_and_len(file)?;
+        #[cfg(test)]
+        race_probe::before_register();
+        let (acquired, releases_now) = Self::register(id, access, checked);
+        if releases_now != releases && matches!(acquired, Acquired::Claimed(_)) {
+            len = file.metadata()?.len();
+        }
+        Ok((acquired, len))
     }
 
     /// Register `id` (see [`acquire_with_len`](Self::acquire_with_len)).
-    fn register(id: Option<FileId>, access: Access, checked: bool) -> Acquired {
+    /// Also returns [`WRITE_RELEASES`] as of the registration.
+    fn register(id: Option<FileId>, access: Access, checked: bool) -> (Acquired, u64) {
+        let mut table = table();
+        let releases = WRITE_RELEASES.load(Ordering::Relaxed);
         let Some(key) = id else {
-            return Acquired::Claimed(Claim {
+            let claim = Claim {
                 id,
                 access,
                 checked,
-            });
+            };
+            return (Acquired::Claimed(claim), releases);
         };
-        let mut table = table();
         let counts = table.entry(key).or_default();
         if checked {
             let conflict = match access {
@@ -154,18 +183,19 @@ impl Claim {
                 if counts.total() == 0 {
                     table.remove(&key);
                 }
-                return Acquired::Refused(conflict);
+                return (Acquired::Refused(conflict), releases);
             }
         }
         match access {
             Access::Read => counts.readers += 1,
             Access::Write => counts.writers += 1,
         }
-        Acquired::Claimed(Claim {
+        let claim = Claim {
             id,
             access,
             checked,
-        })
+        };
+        (Acquired::Claimed(claim), releases)
     }
 
     /// Whether the claim was checked for conflicts when it was taken.
@@ -185,10 +215,13 @@ impl Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
+        let mut table = table();
+        if self.access == Access::Write {
+            WRITE_RELEASES.fetch_add(1, Ordering::Release);
+        }
         let Some(key) = self.id else {
             return;
         };
-        let mut table = table();
         if let Some(counts) = table.get_mut(&key) {
             match self.access {
                 Access::Read => counts.readers = counts.readers.saturating_sub(1),
@@ -330,6 +363,83 @@ fn file_id(file: &File) -> io::Result<Option<FileId>> {
         volume: u64::from(info.volume_serial_number),
         file: (u128::from(info.file_index_high) << 32) | u128::from(info.file_index_low),
     }))
+}
+
+/// Test-only: run a closure on this thread between reading a file's
+/// length and registering the claim, a window too narrow to hit by
+/// chance.
+#[cfg(test)]
+pub(crate) mod race_probe {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static BEFORE_REGISTER: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Run `hook` once, in this thread's next claim.
+    pub(crate) fn set_before_register(hook: impl FnOnce() + 'static) {
+        BEFORE_REGISTER.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn before_register() {
+        // Taken first: the hook may take claims itself.
+        let hook = BEFORE_REGISTER.with(|h| h.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+/// Opens that race with a writable mapping which changes the file's
+/// length and is then dropped: the writer is gone when the claim is
+/// taken, so nothing is refused, and the new mapping must use the length
+/// the writer left.
+#[cfg(test)]
+mod length_race_tests {
+    use super::race_probe::set_before_register;
+    use crate::{MemoryMappedFile, MmapIoError};
+
+    /// 1.3.0 mapped 8192 bytes of a file that was 4096 long by then, and
+    /// `as_slice(4096, 1)` passed its bounds check and raised `SIGBUS`.
+    #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+    #[test]
+    fn an_open_that_races_with_a_shrink_maps_the_new_length() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for open in [MemoryMappedFile::open_ro, MemoryMappedFile::open_rw] {
+            let path = dir.path().join("shrink.bin");
+            let writer = MemoryMappedFile::create_rw(&path, 8192).expect("create");
+            set_before_register(move || {
+                writer.resize(4096).expect("shrink");
+                drop(writer);
+            });
+            let map = open(path.clone()).expect("open");
+            assert_eq!(map.len(), 4096);
+            assert!(matches!(
+                map.as_slice(4096, 1),
+                Err(MmapIoError::OutOfBounds { .. })
+            ));
+        }
+    }
+
+    /// 1.3.0 took the file for empty and "extended" it to 4096 bytes,
+    /// which cut off what the other mapping had written.
+    #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+    #[test]
+    fn open_or_create_never_truncates_a_file_filled_meanwhile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("grow.bin");
+        std::fs::write(&path, b"").expect("empty file");
+        let other = path.clone();
+        set_before_register(move || {
+            let writer = MemoryMappedFile::open_or_create(&other, 8192).expect("other");
+            writer.update_region(8000, b"kept").expect("write");
+        });
+        let map = MemoryMappedFile::open_or_create(&path, 4096).expect("open_or_create");
+        assert_eq!(map.len(), 8192, "truncated to its own default size");
+        assert_eq!(&*map.as_slice(8000, 4).expect("read"), b"kept");
+    }
 }
 
 #[cfg(test)]
