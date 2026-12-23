@@ -2873,10 +2873,13 @@ impl MemoryMappedFile {
     ///   not be determined (e.g. `/proc/self/smaps` unreadable, no
     ///   matching entry found).
     ///
-    /// On Linux, this parses `/proc/self/smaps`, locating the entry
-    /// whose address range contains the mapping's base, and inspects
-    /// `AnonHugePages`, `Private_Hugetlb`, and `Shared_Hugetlb`. Any
-    /// non-zero value yields `Some(true)`.
+    /// On Linux, this parses `/proc/self/smaps` and inspects the
+    /// entries that cover the mapping: `AnonHugePages`,
+    /// `ShmemPmdMapped` (tmpfs and shmem files), `FilePmdMapped` (other
+    /// files), `Private_Hugetlb` and `Shared_Hugetlb`. Any non-zero
+    /// value yields `Some(true)`. Before 1.4.0 the two `PmdMapped`
+    /// fields were not read, so a file on a tmpfs with huge pages
+    /// reported `Some(false)`.
     ///
     /// # Notes
     ///
@@ -2887,8 +2890,8 @@ impl MemoryMappedFile {
     pub fn is_hugepage_backed(&self) -> Option<bool> {
         #[cfg(target_os = "linux")]
         {
-            let base = self.base_addr()?;
-            smaps_hugepage_lookup(base)
+            let (base, len) = self.addr_range();
+            smaps_hugepage_lookup(base, len)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -2896,63 +2899,64 @@ impl MemoryMappedFile {
         }
     }
 
-    /// Return the base address of the mapping as a `usize`. The lock
+    /// Return the base address and length of the mapping. The lock
     /// (for RW) is released before the address is returned; the address
     /// remains the kernel-reported base for the mapping's current
     /// generation. If a concurrent `resize` runs between this call and
     /// any subsequent address-keyed lookup, the lookup may not find the
     /// mapping. Callers must treat that as "unknown".
     #[cfg(target_os = "linux")]
-    fn base_addr(&self) -> Option<usize> {
-        match &self.inner.map {
-            MapVariant::Ro(m) => Some(m.as_ptr() as usize),
-            MapVariant::Rw(lock) | MapVariant::Cow(lock) => Some(lock.read().as_ptr() as usize),
-        }
+    fn addr_range(&self) -> (usize, usize) {
+        let map = self.map_read();
+        (map.base_ptr() as usize, map.len())
     }
 }
 
+/// Whether huge pages back any part of `[base, base + len)`, from
+/// `/proc/self/smaps`; `None` if that cannot be told.
 #[cfg(target_os = "linux")]
-pub(crate) fn smaps_hugepage_lookup(base: usize) -> Option<bool> {
-    use std::io::BufRead;
+pub(crate) fn smaps_hugepage_lookup(base: usize, len: usize) -> Option<bool> {
     let file = std::fs::File::open("/proc/self/smaps").ok()?;
-    let reader = std::io::BufReader::new(file);
+    smaps_hugepage_status(std::io::BufReader::new(file), base, len)
+}
 
+/// The `smaps` fields that count huge pages: transparent ones of
+/// anonymous memory, of tmpfs and shmem files, and of other files, and
+/// hugetlbfs pages.
+#[cfg(any(target_os = "linux", test))]
+const SMAPS_HUGE_FIELDS: &[&str] = &[
+    "AnonHugePages:",
+    "ShmemPmdMapped:",
+    "FilePmdMapped:",
+    "Private_Hugetlb:",
+    "Shared_Hugetlb:",
+];
+
+/// [`smaps_hugepage_lookup`] on the text of an `smaps` file. The kernel
+/// splits a mapping into several entries when `madvise` or `mlock` treats
+/// a part of it differently, so every entry in the range counts.
+#[cfg(any(target_os = "linux", test))]
+fn smaps_hugepage_status(smaps: impl std::io::BufRead, base: usize, len: usize) -> Option<bool> {
+    let end = base.saturating_add(len);
+    let mut found = None;
     let mut in_range = false;
-    let mut found_any_hugepage = false;
-    let mut matched_at_least_once = false;
-
-    for line in reader.lines() {
+    for line in smaps.lines() {
         let line = line.ok()?;
         if let Some((lo, hi)) = parse_smaps_range(&line) {
+            in_range = lo < end && base < hi;
             if in_range {
-                // Just finished the matched entry. Decide.
-                return Some(found_any_hugepage);
+                found = Some(false);
             }
-            if base >= lo && base < hi {
-                in_range = true;
-                matched_at_least_once = true;
-                found_any_hugepage = false;
-            }
-        } else if in_range {
-            if let Some(kb) = parse_smaps_kb_field(
-                &line,
-                &["AnonHugePages:", "Private_Hugetlb:", "Shared_Hugetlb:"],
-            ) {
-                if kb > 0 {
-                    found_any_hugepage = true;
-                }
-            }
+        } else if in_range
+            && parse_smaps_kb_field(&line, SMAPS_HUGE_FIELDS).is_some_and(|kb| kb > 0)
+        {
+            return Some(true);
         }
     }
-
-    if matched_at_least_once {
-        Some(found_any_hugepage)
-    } else {
-        None
-    }
+    found
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn parse_smaps_range(line: &str) -> Option<(usize, usize)> {
     // Range header lines look like:
     //   7f1234567000-7f1234578000 rw-s 00000000 00:00 0
@@ -2964,7 +2968,7 @@ fn parse_smaps_range(line: &str) -> Option<(usize, usize)> {
     Some((lo, hi))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn parse_smaps_kb_field(line: &str, prefixes: &[&str]) -> Option<u64> {
     for p in prefixes {
         if let Some(rest) = line.strip_prefix(p) {
@@ -4290,6 +4294,72 @@ mod unmap_race_tests {
     }
 }
 
+#[cfg(test)]
+mod smaps_status_tests {
+    //! `is_hugepage_backed` on fixed `smaps` text (all platforms).
+
+    use super::smaps_hugepage_status;
+
+    /// Entries as the kernel writes them (6.x, shortened): a mapping of
+    /// a file in `[0x10000, 0x30000)` that `madvise` or `mlock` on a part
+    /// has split in two, next to unrelated neighbours that use huge pages.
+    fn smaps(first: &str, second: &str) -> String {
+        format!(
+            "0000f000-00010000 rw-p 00000000 00:00 0 [heap]\n\
+             Size:                  4 kB\n\
+             AnonHugePages:      2048 kB\n\
+             VmFlags: rd wr mr mw me ac sd\n\
+             00010000-00020000 rw-s 00000000 00:2a 3 /t/f.bin\n\
+             Rss:                  64 kB\n\
+             {first}\n\
+             VmFlags: rd wr sh mr mw me ms sd\n\
+             00020000-00030000 rw-s 00010000 00:2a 3 /t/f.bin\n\
+             Rss:                  64 kB\n\
+             {second}\n\
+             VmFlags: rd wr sh mr mw me ms lo sd\n\
+             00030000-00040000 rw-p 00000000 00:00 0\n\
+             AnonHugePages:      2048 kB\n"
+        )
+    }
+
+    fn status(text: &str, base: usize, len: usize) -> Option<bool> {
+        smaps_hugepage_status(text.as_bytes(), base, len)
+    }
+
+    #[test]
+    fn every_kind_of_huge_page_counts() {
+        for field in [
+            "AnonHugePages",
+            "ShmemPmdMapped",
+            "FilePmdMapped",
+            "Shared_Hugetlb",
+            "Private_Hugetlb",
+        ] {
+            let text = smaps(&format!("{field}:     2048 kB"), "THPeligible: 1");
+            assert_eq!(status(&text, 0x10000, 0x20000), Some(true), "{field}");
+            let text = smaps(&format!("{field}:        0 kB"), "THPeligible: 1");
+            assert_eq!(status(&text, 0x10000, 0x20000), Some(false), "{field}");
+        }
+    }
+
+    /// "Any portion" includes the parts past the first entry.
+    #[test]
+    fn a_split_mapping_is_checked_to_its_end() {
+        let text = smaps("ShmemPmdMapped: 0 kB", "AnonHugePages: 2048 kB");
+        assert_eq!(status(&text, 0x10000, 0x20000), Some(true));
+        // Only the first half: neither the second half nor the
+        // neighbours count.
+        assert_eq!(status(&text, 0x10000, 0x10000), Some(false));
+    }
+
+    #[test]
+    fn an_unmapped_range_is_unknown() {
+        let text = smaps("AnonHugePages: 2048 kB", "AnonHugePages: 2048 kB");
+        assert_eq!(status(&text, 0x50000, 0x1000), None);
+        assert_eq!(status("", 0x10000, 0x1000), None);
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod smaps_tests {
     //! Unit tests for the private `/proc/self/smaps` parsing behind
@@ -4365,20 +4435,20 @@ mod smaps_tests {
     #[test]
     fn lookup_of_an_unmapped_address_is_unknown() {
         // Page zero is never mapped (vm.mmap_min_addr).
-        assert_eq!(smaps_hugepage_lookup(0), None);
-        assert_eq!(smaps_hugepage_lookup(1), None);
+        assert_eq!(smaps_hugepage_lookup(0, 1), None);
+        assert_eq!(smaps_hugepage_lookup(1, 1), None);
     }
 
     #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
     #[test]
     fn lookup_of_live_mappings_is_known() {
         let heap = vec![1u8; 1 << 20];
-        assert!(smaps_hugepage_lookup(heap.as_ptr() as usize).is_some());
+        assert!(smaps_hugepage_lookup(heap.as_ptr() as usize, heap.len()).is_some());
         let stack = 0u64;
-        assert!(smaps_hugepage_lookup(std::ptr::addr_of!(stack) as usize).is_some());
+        assert!(smaps_hugepage_lookup(std::ptr::addr_of!(stack) as usize, 8).is_some());
         // The last entry in smaps (no header follows it) is decided at
         // end of input. Its address is not fixed, so just exercise it.
-        let _ = smaps_hugepage_lookup(usize::MAX - 4095);
+        let _ = smaps_hugepage_lookup(usize::MAX - 4095, 4095);
     }
 
     #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
@@ -4401,7 +4471,7 @@ mod smaps_tests {
             )
         };
         m.fill(7);
-        assert!(smaps_hugepage_lookup(m.as_ptr() as usize).is_some());
+        assert!(smaps_hugepage_lookup(m.as_ptr() as usize, len).is_some());
     }
 }
 
