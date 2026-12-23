@@ -1,7 +1,7 @@
 name: Hardening
 
 # Checks beyond the main test matrix in ci.yml: Miri over the pure
-# logic, a short run of every fuzz target, the test suite on 32-bit
+# logic, loom models of the lock-free code, a short run of every fuzz target, the test suite on 32-bit
 # targets, the full-disk regression test on a 1 MiB file system,
 # ThreadSanitizer over the concurrency tests, AddressSanitizer over
 # the unit and integration tests, and (on a schedule or on demand)
@@ -54,6 +54,31 @@ jobs:
 
       - name: Miri (all features)
         run: cargo miri test --all-features --lib --tests
+
+  # Loom runs the models of the mapping lock (src/map_lock.rs) and the
+  # view slots (src/view_slots.rs) through every interleaving with up
+  # to 3 preemptions. Debug assertions stay on: the lock checks its
+  # invariant with one. The count guards against a filter that matches
+  # nothing.
+  loom:
+    name: loom
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: --cfg mmap_io_loom -C debug-assertions=on
+      LOOM_MAX_PREEMPTIONS: 3
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Loom models
+        run: |
+          count=$(cargo test --release --lib loom_tests -- --list | grep -c ': test$')
+          echo "$count models"
+          test "$count" -ge 13
+          cargo test --release --lib loom_tests
 
   # A short libFuzzer run per target catches harness rot and shallow
   # crashes on every PR. Long runs stay manual (see fuzz/README.md).

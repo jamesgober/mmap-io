@@ -23,8 +23,10 @@
 //!
 //! **The invariant behind the write path.** `B` is cleared only by a
 //! writer that holds `R` and, before it lets go of `R`, either finishes
-//! its scan or sets `B` again. No writer takes `X` while `R` or `B` is
-//! set. So a writer that takes `X` with `B` clear follows a finished
+//! its scan or sets `B` again. Readers set `B` only in the RMW that counts
+//! them, and only over a word with neither `W` nor `R`, so `B` never comes
+//! on during a scan. No writer takes `X` while `B` or another writer's `R`
+//! is set. So a writer that takes `X` with `B` clear follows a finished
 //! scan, which waited out every fast reader that could have seen `B`;
 //! readers whose re-check came after the clearing RMW see `B` clear
 //! (the [`hs`] handshake) and count themselves in the word instead.
@@ -345,27 +347,30 @@ impl<T> MapLock<T> {
 
     /// Count a reader in the word if it still holds `v`. Turns the bias
     /// back on when the inhibit time has passed.
+    ///
+    /// The bias comes on in the same RMW that counts the reader. Set in a
+    /// second step, `B` could land after another thread had turned the
+    /// bias on and a writer had started to revoke it: `B` and `R` set
+    /// together, a nested reader in a slot the writer has already
+    /// scanned, and the writer taking `X` over it.
     #[inline]
     fn try_count_reader(&self, v: u32) -> bool {
         assert!(
             v & COUNT != COUNT,
             "mmap-io: too many readers of one mapping"
         );
-        if self
-            .word
+        // The callers checked `X`. With `W` and `R` clear too, no writer
+        // holds the lock, waits or revokes; one that comes later finds
+        // `B` and revokes before it takes `X`.
+        let bias = if v & (B | W | R) == 0 && self.bias_allowed() {
+            B
+        } else {
+            0
+        };
+        self.word
             .0
-            .compare_exchange_weak(v, v + 1, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            return false;
-        }
-        if v & (B | W | R) == 0 && self.bias_allowed() {
-            // No writer holds `X` (this reader's count keeps it out) and
-            // none is waiting or revoking. A writer that comes later
-            // finds `B` and revokes before it takes `X`.
-            self.word.0.fetch_or(B, Ordering::Relaxed);
-        }
-        true
+            .compare_exchange_weak(v, (v + 1) | bias, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
     }
 
     // ------------------------------------------------------ write paths
@@ -442,6 +447,7 @@ impl<T> MapLock<T> {
         let t1 = now_ns();
         loop {
             let v = self.word.0.load(Ordering::Relaxed);
+            debug_assert!(v & (R | B) == R, "the bias came on during a revocation");
             if v & COUNT == 0 {
                 if self
                     .word
@@ -1264,6 +1270,30 @@ mod loom_tests {
             });
             t.join().unwrap();
             w.join().unwrap();
+        });
+    }
+
+    /// The bias must not come on while a writer revokes it. The outer
+    /// read is counted while the bias is off; before it gets to turn the
+    /// bias on, the other thread does so and then starts to revoke it.
+    /// If the late reader then set `B`, its nested read would take a slot
+    /// that the writer has already scanned, and the writer would take the
+    /// lock once the outer read ended.
+    #[test]
+    fn late_bias_vs_revoking_writer() {
+        loom::model(|| {
+            let lock = new_lock();
+            let l2 = Arc::clone(&lock);
+            let t = thread::spawn(move || {
+                drop(l2.read()); // turns the bias on
+                write(&l2, 1); // revokes it
+            });
+            let outer = lock.read();
+            let inner = lock.read();
+            drop(outer);
+            let _ = inner.0.with(|p| unsafe { *p });
+            drop(inner);
+            t.join().unwrap();
         });
     }
 
