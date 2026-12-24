@@ -203,6 +203,22 @@ jobs:
             exit 1
           fi
 
+      - name: Reserve explicit huge pages
+        run: |
+          sudo sysctl vm.nr_hugepages=16
+          grep HugePages_ /proc/meminfo
+
+      - name: Mappings on explicit huge pages
+        env:
+          MMAP_IO_HUGETLB: 1
+        run: |
+          cargo test --all-features --test hugetlb -- --nocapture --test-threads=1 2>&1 | tee hugetlb.log
+          grep -Eq "test result: ok. [1-9][0-9]* passed" hugetlb.log
+          if grep -q "skipped" hugetlb.log; then
+            echo "an explicit huge-page test was skipped" >&2
+            exit 1
+          fi
+
   # The same promise on macOS, where a full volume does not raise SIGBUS
   # but loses the data: the tests fill a small APFS disk image and write
   # through a mapping on it. The main matrix skips them. The job fails

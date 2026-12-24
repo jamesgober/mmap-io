@@ -423,6 +423,18 @@ impl Mapping {
         let Some((addr, count)) = span else {
             return Ok(());
         };
+        #[cfg(unix)]
+        let (addr, count) = match self.backing.hint_unit() {
+            Some(unit) => {
+                let start = addr as usize - self.base() as usize;
+                let (start, count) = range::widen(start, count, unit, self.os_len);
+                // SAFETY: `widen` keeps `start + count` within `os_len`,
+                // the length of the live OS mapping that starts at
+                // `base()`, and `start` a multiple of the huge page size.
+                (unsafe { self.base().add(start) }, count)
+            }
+            None => (addr, count),
+        };
         // SAFETY: page-aligned, non-empty range inside this live
         // mapping (`span`), and DontNeed on private memory was refused
         // above, which is `os::advise`'s contract.
@@ -1089,8 +1101,10 @@ impl RawMmap {
     /// `[offset, offset + len)` of the window.
     ///
     /// The start is widened down to a page boundary, as `madvise`
-    /// requires; the end is not widened past the window. A zero-length
-    /// range is a validated no-op.
+    /// requires; the end is not widened past the window. On a mapping of
+    /// explicit huge pages ([`RawMmapOptions::huge`]) the hint applies to
+    /// every huge page the range touches. A zero-length range is a
+    /// validated no-op.
     ///
     /// - **Unix**: `madvise` with the matching `MADV_*` constant.
     /// - **Windows**: `WillNeed` calls `PrefetchVirtualMemory`; the
