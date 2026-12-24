@@ -147,7 +147,7 @@ The following optional Cargo features enable extended functionality:
 |------------|-----------------------------------------------------------------------------------------------------|
 | `async`    | Runtime-agnostic async helpers (drives on tokio, smol, async-std, custom executors).                |
 | `bytes`    | `bytes::Bytes` conversions for the hyper/tower/tonic/axum/reqwest ecosystem.                        |
-| `advise`   | Memory hinting via **`madvise`/`posix_madvise` (Unix)** or **Prefetch (Windows)**.                  |
+| `advise`   | Memory hinting via **`madvise` (Unix)** or **`PrefetchVirtualMemory` (Windows)**.                         |
 | `iterator` | Iterator-based access to memory chunks or pages with zero-copy read access.                         |
 | `hugepages` | Transparent huge page hint (`madvise(MADV_HUGEPAGE)`) on Linux RW mappings; `AnonymousMmap::with_huge_pages` (1.1.0: `MAP_HUGETLB`, falling back to the hint). No effect elsewhere. Use `is_hugepage_backed()` to confirm at runtime.|
 | `cow`      | Copy-on-Write mapping mode: read-only by default; opt-in private writable views (per-process isolation, since 1.1.0). |
@@ -2757,6 +2757,7 @@ for handle in handles {
 <br><br>
 
 ## Version History
+- **1.4.1**: Dropping an `EveryMillis` mapping no longer hangs on a leaked view (Windows, macOS); `Sequential` and `Random` hints work on explicit huge pages (Linux). No API changes.
 - **1.4.0**: Fixes from a second full audit: an open that races with a resize no longer maps past the end of the file (1.3.0), a lost create race no longer deletes the file, `flush()` reports a full volume on macOS, and more; concurrent reads of one read-write mapping scale with threads. No API changes.
 - **1.3.0**: A failed flush stays failed: every later flush of the mapping returns `FlushFailed` until `clear_flush_error()`. `copy_mmap` refuses a mapped destination. Read-only accessors are inlined, an open asks for the file's metadata once, `update_region` does one atomic update fewer. Deprecated for 2.0: `current_len`, `TouchHint::Lazy`, `FlushPolicy::Manual`, `copy_mmap`, `delete_mmap`. Licensed under MIT OR Apache-2.0. No API removed.
 - **1.2.0**: Soundness: a process-wide registry of mappings by file identity refuses a second mapping, `write_mmap`, `create_mmap`, `create_rw` truncation or shrinking `resize` that could change or truncate bytes behind another mapping's borrows (`InvalidMode` / `ResizeFailed`); `MemoryMappedFileBuilder::allow_aliasing` (`unsafe`) opts out. Disk space is reserved on create and grow (`fallocate` / `F_PREALLOCATE`), so a full disk is an error instead of `SIGBUS`; `MemoryMappedFileBuilder::sparse` opts out. `unmap()` no longer fails spuriously under `EveryMillis`, and dropping the last handle joins the flusher. `flush()` no longer holds the lock during the device flush on Linux and Windows. An empty file on a writable path and a missing builder size are `Io(InvalidInput)` (were `ResizeFailed`). Docs: Windows files are not sparse; iterators register each item only. No API removed.
