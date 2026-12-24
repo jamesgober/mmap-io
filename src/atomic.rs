@@ -227,7 +227,7 @@ pub(crate) fn view_parts<'a, T: AtomicCell>(
     // casts are lossless.
     let start = offset as usize;
     let end = (offset + len) as usize;
-    let reg = views.register_atomic(start, end, size as usize)?;
+    let reg = views.register_atomic_view(lock, start, end, size as usize)?;
     // SAFETY: `start + len <= guard.len()` was checked above against
     // the length of the mapping that `guard` keeps mapped, so
     // `as_ptr().add(start)` stays within (or one past the end of) the

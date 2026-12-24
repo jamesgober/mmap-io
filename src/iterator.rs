@@ -32,7 +32,7 @@ use crate::raw::RawMmapMut;
 use crate::utils::page_size;
 #[cfg(not(feature = "atomic"))]
 use crate::views::PlainReg;
-use crate::views::ViewRegistry;
+use crate::views::{view_word, ViewRegistry};
 use std::marker::PhantomData;
 
 /// Where a [`ChunkIterator`] reads its bytes from.
@@ -135,7 +135,8 @@ impl<'a> Iterator for ChunkIterator<'a> {
             // it lives. `end <= total_len` was read under the pin guard,
             // which is still held, so the range is valid.
             ChunkSource::Locked { lock, views, .. } => {
-                let guard = lock.read();
+                let word = view_word(start as u64, (end - start) as u64);
+                let guard = lock.read_with(word);
                 // Without the `atomic` feature no atomic view exists, so
                 // there is nothing to register against.
                 #[cfg(not(feature = "atomic"))]
@@ -148,11 +149,12 @@ impl<'a> Iterator for ChunkIterator<'a> {
                     ))
                 }
                 #[cfg(feature = "atomic")]
-                Some(match views.register_plain(start, end) {
+                Some(match views.register_view(&guard, word, start, end) {
                     Ok(reg) => MappedSlice::guarded(guard, reg, start..end),
                     Err(_) => {
                         // Overlaps a live atomic view: copy instead of
                         // lending `&[u8]` to bytes that may be stored to.
+                        guard.clear_range();
                         let mut copy = vec![0u8; end - start].into_boxed_slice();
                         // SAFETY: `[start, end)` lies within the mapping
                         // `guard` holds a read guard on (checked against

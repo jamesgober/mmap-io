@@ -35,7 +35,7 @@ use parking_lot::RwLock;
 use crate::errors::{MmapIoError, Result};
 use crate::registry::{Access, Acquired, Claim};
 use crate::utils::slice_range;
-use crate::views::{PlainReg, ViewRegistry};
+use crate::views::{self, PlainReg, ViewRegistry};
 
 // Error message constants
 const ERR_ZERO_SIZE: &str = "Size must be greater than zero";
@@ -927,9 +927,27 @@ impl MemoryMappedFile {
         offset: u64,
         len: u64,
     ) -> Result<MappedSlice<'a>> {
-        let map = MapRead::Guarded(lock.read());
-        let (start, end) = slice_range(offset, len, map.len() as u64)?;
-        map.into_view(&self.inner.views, start..end)
+        // The range goes into the guard's slot before it is checked: the
+        // length is only known under the guard. A range past the end
+        // names no byte an atomic view could hold.
+        let word = views::view_word(offset, len);
+        let guard = lock.read_with(word);
+        self.guarded_view(guard, word, offset, len)
+    }
+
+    /// The view of `[offset, offset + len)` under `guard`, taken with
+    /// `word` for that range.
+    #[inline]
+    fn guarded_view<'a>(
+        &'a self,
+        guard: ReadGuard<'a, RawMmapMut>,
+        word: usize,
+        offset: u64,
+        len: u64,
+    ) -> Result<MappedSlice<'a>> {
+        let (start, end) = slice_range(offset, len, RawMmapMut::len(&guard) as u64)?;
+        let reg = self.inner.views.register_view(&guard, word, start, end)?;
+        Ok(MappedSlice::guarded(guard, reg, start..end))
     }
 
     /// Migration shim that mirrors the 0.9.6 `as_slice` signature:
@@ -1158,15 +1176,19 @@ impl MemoryMappedFile {
         if len == 0 {
             return Ok(Some(MappedSlice::owned(&[])));
         }
-        let map = match &self.inner.map {
-            MapVariant::Ro(m) => MapRead::Shared(m),
-            MapVariant::Rw(lock) | MapVariant::Cow(lock) => match lock.try_read() {
-                Some(guard) => MapRead::Guarded(guard),
-                None => return Ok(None),
-            },
-        };
-        let (start, end) = slice_range(offset, len, map.len() as u64)?;
-        map.into_view(&self.inner.views, start..end).map(Some)
+        match &self.inner.map {
+            MapVariant::Ro(m) => {
+                let (start, end) = slice_range(offset, len, m.len() as u64)?;
+                Ok(Some(MappedSlice::owned(&m[start..end])))
+            }
+            MapVariant::Rw(lock) | MapVariant::Cow(lock) => {
+                let word = views::view_word(offset, len);
+                match lock.try_read_with(word) {
+                    Some(guard) => self.guarded_view(guard, word, offset, len).map(Some),
+                    None => Ok(None),
+                }
+            }
+        }
     }
 
     /// Non-blocking [`as_slice_mut`](Self::as_slice_mut): returns
@@ -2415,32 +2437,11 @@ impl<'a> MapRead<'a> {
         }
     }
 
-    /// Turn this access into a `MappedSlice` over `range`, registering
-    /// it as a plain view in `views` for RW / writable COW mappings. The range
-    /// must have been validated against `self.len()` and be non-empty.
-    ///
-    /// # Errors
-    ///
-    /// `InvalidMode` if the range overlaps a live atomic view.
-    #[inline]
-    pub(crate) fn into_view(
-        self,
-        views: &'a ViewRegistry,
-        range: std::ops::Range<usize>,
-    ) -> Result<MappedSlice<'a>> {
-        match self {
-            MapRead::Shared(s) => Ok(MappedSlice::owned(&s[range])),
-            MapRead::Guarded(g) => {
-                let reg = views.register_plain(range.start, range.end)?;
-                Ok(MappedSlice::guarded(g, reg, range))
-            }
-        }
-    }
-
     /// Copy `dst.len()` bytes at mapping offset `start` into `dst`.
     /// The range must have been validated against `self.len()`. On RW and
     /// writable COW mappings bytes under a live atomic view are read with atomic
     /// loads.
+    #[cfg(feature = "bytes")]
     pub(crate) fn copy_to(&self, views: &ViewRegistry, start: usize, dst: &mut [u8]) {
         match self {
             MapRead::Shared(s) => dst.copy_from_slice(&s[start..start + dst.len()]),
@@ -2928,9 +2929,17 @@ impl MemoryMappedFile {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<()> {
-        let map = MapRead::Guarded(lock.read());
-        let (start, _end) = slice_range(offset, buf.len() as u64, map.len() as u64)?;
-        map.copy_to(&self.inner.views, start, buf);
+        let word = views::copy_word(offset, buf.len() as u64);
+        let guard = lock.read_with(word);
+        let (start, _end) = slice_range(offset, buf.len() as u64, RawMmapMut::len(&guard) as u64)?;
+        // SAFETY: the range was checked against the length of the mapping
+        // `guard` protects, `guard` is held for the call, and every atomic
+        // view of this mapping registers in `views` (see `crate::atomic`).
+        unsafe {
+            self.inner
+                .views
+                .copy_under(&guard, word, RawMmapMut::as_ptr(&guard), start, buf);
+        }
         Ok(())
     }
 }

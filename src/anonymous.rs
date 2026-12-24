@@ -29,7 +29,7 @@ use crate::raw::RawMmapMut;
 use crate::errors::{MmapIoError, Result};
 use crate::mmap::{MappedSlice, MappedSliceMut};
 use crate::utils::slice_range;
-use crate::views::ViewRegistry;
+use crate::views::{self, ViewRegistry};
 
 // Mirrors the same constants used in `mmap.rs`. Kept module-local so a
 // future refactor of one does not silently drift the other.
@@ -238,12 +238,16 @@ impl AnonymousMmap {
         let (start, _end) = slice_range(offset, buf.len() as u64, self.len)?;
         // Recursive: a thread that already holds a view must not
         // deadlock behind a queued writer.
-        let guard = self.map.read();
+        let word = views::copy_word(offset, buf.len() as u64);
+        let guard = self.map.read_with(word);
         // SAFETY: `[start, end)` lies within the mapping (checked
         // against `self.len`, which never changes), `guard` is a read
         // guard held for the call, and every atomic view of this
-        // mapping registers in `self.views`: `copy_out`'s contract.
-        unsafe { self.views.copy_out(RawMmapMut::as_ptr(&guard), start, buf) };
+        // mapping registers in `self.views`: `copy_under`'s contract.
+        unsafe {
+            self.views
+                .copy_under(&guard, word, RawMmapMut::as_ptr(&guard), start, buf);
+        }
         Ok(())
     }
 
@@ -283,8 +287,9 @@ impl AnonymousMmap {
             return Ok(MappedSlice::owned(&[]));
         }
         let (start, end) = slice_range(offset, len, self.len)?;
-        let guard = self.map.read();
-        let reg = self.views.register_plain(start, end)?;
+        let word = views::view_word(offset, len);
+        let guard = self.map.read_with(word);
+        let reg = self.views.register_view(&guard, word, start, end)?;
         Ok(MappedSlice::guarded(guard, reg, start..end))
     }
 
@@ -337,10 +342,11 @@ impl AnonymousMmap {
             return Ok(Some(MappedSlice::owned(&[])));
         }
         let (start, end) = slice_range(offset, len, self.len)?;
-        let Some(guard) = self.map.try_read() else {
+        let word = views::view_word(offset, len);
+        let Some(guard) = self.map.try_read_with(word) else {
             return Ok(None);
         };
-        let reg = self.views.register_plain(start, end)?;
+        let reg = self.views.register_view(&guard, word, start, end)?;
         Ok(Some(MappedSlice::guarded(guard, reg, start..end)))
     }
 
