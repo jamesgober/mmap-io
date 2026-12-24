@@ -202,6 +202,17 @@ impl<T> MapLock<T> {
         self.slow_read()
     }
 
+    /// Like [`read`](Self::read), but gives up once `cancelled` returns
+    /// `true`. It is asked only while the lock is not available, at least
+    /// once per park timeout.
+    #[cfg(any(not(target_os = "linux"), all(test, not(mmap_io_loom))))]
+    pub(crate) fn read_unless(&self, cancelled: impl Fn() -> bool) -> Option<ReadGuard<'_, T>> {
+        if let Some(slot) = self.fast_read() {
+            return Some(self.read_guard(slot));
+        }
+        self.slow_read_unless(cancelled)
+    }
+
     /// Shared access if it is available without waiting.
     #[inline]
     pub(crate) fn try_read(&self) -> Option<ReadGuard<'_, T>> {
@@ -331,15 +342,26 @@ impl<T> MapLock<T> {
 
     #[cold]
     fn slow_read(&self) -> ReadGuard<'_, T> {
+        loop {
+            if let Some(guard) = self.slow_read_unless(|| false) {
+                return guard;
+            }
+        }
+    }
+
+    fn slow_read_unless(&self, cancelled: impl Fn() -> bool) -> Option<ReadGuard<'_, T>> {
         let mut wait = Waiter::new();
         let blocking = if holds_a_read() { X } else { X | W };
         loop {
             let v = self.word.0.load(Ordering::Relaxed);
             if v & blocking == 0 {
                 if self.try_count_reader(v) {
-                    return self.read_guard(SLOTS);
+                    return Some(self.read_guard(SLOTS));
                 }
                 continue;
+            }
+            if cancelled() {
+                return None;
             }
             wait.wait(self, Key::Readers, |v| v & blocking != 0);
         }
@@ -1125,6 +1147,26 @@ mod tests {
         // A failed try_write during a revocation put the bias back, and
         // the next write still sees every reader.
         assert_eq!(lock.word.0.load(Ordering::Relaxed) & (X | W | COUNT), 0);
+    }
+
+    #[test]
+    fn read_unless_waits_until_cancelled() {
+        finishes_within(10, || {
+            let lock = MapLock::new(0u32);
+            // Free: the question is never asked.
+            assert!(lock.read_unless(|| unreachable!()).is_some());
+
+            let writer = lock.write();
+            let asked = AtomicU64::new(0);
+            let read = lock.read_unless(|| asked.fetch_add(1, Ordering::Relaxed) == 100);
+            assert!(read.is_none(), "a reader got in beside the writer");
+            assert_eq!(asked.load(Ordering::Relaxed), 101);
+            drop(writer);
+
+            // Giving up left nothing behind: both kinds of access work.
+            drop(lock.read_unless(|| false).expect("read"));
+            drop(lock.try_write().expect("write"));
+        });
     }
 
     #[test]

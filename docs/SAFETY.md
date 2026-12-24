@@ -141,7 +141,9 @@ part as follows.
   another claim on the file exists (possible only through
   `allow_aliasing`). The `EveryMillis` worker holds only a `Weak` to the
   mapping state; dropping the last handle joins it, so the claim is
-  released by the time `drop` returns.
+  released by the time `drop` returns. A view leaked with
+  `mem::forget` cannot block that join: the worker stops waiting for
+  the mapping's lock once no handle is left.
 - **`allow_aliasing`.** The builder's `unsafe fn allow_aliasing` skips
   the registry checks for the mapping it builds (the claim is still
   recorded). Its contract is the raw one restated for the managed
