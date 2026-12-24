@@ -7,9 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-25
+
+Patch release: two fixes. No API was added or changed.
+
 ### Fixed
 
 - **Dropping an `EveryMillis` mapping no longer hangs on a leaked view (Windows and macOS).** If a view from `as_slice_mut` was leaked with `mem::forget` while bytes were pending, the background thread waited for that view's lock forever, and the last drop (or `unmap`) of the mapping waited for the thread. The thread now stops waiting once the last handle is gone. As before, dropping the mapping does not flush.
+- **Linux: `Sequential` and `Random` hints work on explicit huge pages.** On a raw mapping made with `RawMmapOptions::huge()`, `advise` and `advise_range` failed with `EINVAL` for every range that did not cover whole huge pages, and so for the whole mapping if its length was not a multiple of the huge page size (usually 2 MiB). The hint now applies to every huge page the range touches.
+
+### Documentation
+
+- **The docs build without warnings on Rust 1.101.** rustdoc 1.101 resolves two links of the `raw` module docs differently and could not find their targets.
+- The README, `docs/API.md` and `Cargo.toml` no longer name system calls the crate does not make (`posix_madvise`, Windows large pages).
 
 ## [1.4.0] - 2026-12-23
 
@@ -1065,7 +1075,8 @@ impls. Everything is additive; no API breaks.
 - Basic README.
 
 <!-- LINK REFERENCE -->
-[Unreleased]: https://github.com/jamesgober/mmap-io/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/jamesgober/mmap-io/compare/v1.4.1...HEAD
+[1.4.1]: https://github.com/jamesgober/mmap-io/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/jamesgober/mmap-io/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/jamesgober/mmap-io/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/jamesgober/mmap-io/compare/v1.1.1...v1.2.0
