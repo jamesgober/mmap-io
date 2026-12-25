@@ -2274,7 +2274,8 @@ Since 1.1.0:
 - `huge()` asks `map_anon` for explicit huge pages (`MAP_HUGETLB` on
   Linux and Android, default size from `/proc/meminfo`). The OS
   mapping is rounded up to whole huge pages; `len()` still reports the
-  requested length. Without reserved huge pages (`vm.nr_hugepages`,
+  requested length, and `advise_range` applies to every huge page the
+  range touches. Without reserved huge pages (`vm.nr_hugepages`,
   0 on most systems) `map_anon` fails with the OS error, usually
   `ENOMEM`; the raw tier does not fall back. `AnonymousMmap::with_huge_pages`
   does. Ignored for file maps and on other platforms; Windows large

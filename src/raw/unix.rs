@@ -38,11 +38,27 @@ pub(crate) enum Backing {
     /// Read-only, private copy-on-write, or anonymous: there is no
     /// shared file data to write back, so flush is a validated no-op.
     Private,
+    /// Anonymous memory on explicit huge pages (`MAP_HUGETLB`) of this
+    /// size. Nothing to flush, as for `Private`; the kernel cannot give
+    /// parts of one huge page different hints.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    Huge(#[cfg_attr(not(feature = "advise"), allow(dead_code))] usize),
     /// `MAP_SHARED` with write access: flush calls `msync`.
     Shared,
 }
 
 impl Backing {
+    /// Smallest block, in bytes, that a hint can apply to, if it is
+    /// larger than a page.
+    #[cfg(feature = "advise")]
+    pub(crate) fn hint_unit(&self) -> Option<usize> {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Backing::Huge(size) => Some(*size),
+            _ => None,
+        }
+    }
+
     /// Called after a read-only `MAP_SHARED` file mapping was made
     /// writable with `mprotect`: from now on flush must call `msync`.
     pub(crate) fn mark_shared_writable(&mut self) -> io::Result<()> {
@@ -169,7 +185,7 @@ pub(crate) unsafe fn map_anon(
     map_len: usize,
     extra: MapFlags,
 ) -> io::Result<(NonNull<u8>, Backing, usize)> {
-    let (os_len, huge_flag) = huge_layout(map_len, extra)?;
+    let (os_len, huge_flag, backing) = huge_layout(map_len, extra)?;
     let flags = libc::MAP_PRIVATE | libc::MAP_ANON | populate_flag(extra) | huge_flag;
     // SAFETY: same reasoning as `map_file`: null hint, no MAP_FIXED,
     // non-zero length (`os_len >= map_len > 0`, at most isize::MAX as
@@ -193,7 +209,7 @@ pub(crate) unsafe fn map_anon(
     if addr == libc::MAP_FAILED {
         return Err(io::Error::last_os_error());
     }
-    finish(addr, os_len).map(|base| (base, Backing::Private, os_len))
+    finish(addr, os_len).map(|base| (base, backing, os_len))
 }
 
 /// `MAP_POPULATE` when requested on Linux / Android, otherwise no flag.
@@ -208,11 +224,11 @@ fn populate_flag(extra: MapFlags) -> libc::c_int {
     0
 }
 
-/// OS length and extra `mmap` flag for an anonymous mapping of
+/// OS length, extra `mmap` flag and backing for an anonymous mapping of
 /// `map_len` bytes. With `extra.huge` on Linux / Android the length is
 /// rounded up to the huge page size and `MAP_HUGETLB` is returned;
 /// elsewhere the request is ignored.
-fn huge_layout(map_len: usize, extra: MapFlags) -> io::Result<(usize, libc::c_int)> {
+fn huge_layout(map_len: usize, extra: MapFlags) -> io::Result<(usize, libc::c_int, Backing)> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if extra.huge {
@@ -230,11 +246,11 @@ fn huge_layout(map_len: usize, extra: MapFlags) -> io::Result<(usize, libc::c_in
                         ),
                     )
                 })?;
-            return Ok((rounded, libc::MAP_HUGETLB));
+            return Ok((rounded, libc::MAP_HUGETLB, Backing::Huge(huge)));
         }
     }
     let _ = extra;
-    Ok((map_len, 0))
+    Ok((map_len, 0, Backing::Private))
 }
 
 /// Default huge page size from `/proc/meminfo` (`Hugepagesize:`),
@@ -295,6 +311,8 @@ pub(crate) unsafe fn flush(
 ) -> io::Result<()> {
     match backing {
         Backing::Private => Ok(()),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Backing::Huge(_) => Ok(()),
         Backing::Shared => {
             let flags = match mode {
                 FlushMode::Sync => libc::MS_SYNC,
