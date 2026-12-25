@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Dropping an `EveryMillis` mapping no longer hangs on a leaked view (Windows and macOS).** If a view from `as_slice_mut` was leaked with `mem::forget` while bytes were pending, the background thread waited for that view's lock forever, and the last drop (or `unmap`) of the mapping waited for the thread. The thread now stops waiting once the last handle is gone. As before, dropping the mapping does not flush.
+
 ## [1.4.0] - 2026-12-23
 
 Minor release: fixes from a second full audit of the crate, and concurrent reads of one mapping that scale with threads. Upgrade from 1.3.0 in particular: an open that races with a resize could map past the end of the file there. No API was added or changed.

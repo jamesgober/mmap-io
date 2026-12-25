@@ -10,6 +10,8 @@
 use mmap_io::{flush::FlushPolicy, MemoryMappedFile, MmapMode};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::mpsc;
+use std::time::Duration;
 
 mod common;
 use common::tmp_path;
@@ -98,4 +100,57 @@ fn time_based_flusher_terminates_on_drop() {
         drop(mmap);
         let _ = fs::remove_file(&path);
     }
+}
+
+/// Drop the last handle of an `EveryMillis` mapping whose view, taken by
+/// `leak`, was never released, with bytes pending so that the worker
+/// flushes. `drop` joins the worker; if the worker waited for the leaked
+/// view, `drop` never returned (Windows and macOS, where a flush needs
+/// the mapping's read lock).
+fn drop_after_leaking(name: &str, leak: fn(&MemoryMappedFile)) {
+    let path = tmp_path(name);
+    let _ = fs::remove_file(&path);
+    let mmap = MemoryMappedFile::builder(&path)
+        .mode(MmapMode::ReadWrite)
+        .size(4096)
+        .flush_policy(FlushPolicy::EveryMillis(200))
+        .create()
+        .expect("create");
+    mmap.update_region(0, b"kept").expect("write");
+    leak(&mmap);
+    // Two intervals: the worker is in its flush by now.
+    std::thread::sleep(Duration::from_millis(500));
+
+    let (done, dropped) = mpsc::channel();
+    std::thread::spawn(move || {
+        drop(mmap);
+        let _ = done.send(());
+    });
+    assert!(
+        dropped.recv_timeout(Duration::from_secs(10)).is_ok(),
+        "dropping the mapping hung on a leaked view"
+    );
+    // The mapping is gone: a second one of the file is allowed again.
+    let again = MemoryMappedFile::open_rw(&path).expect("reopen");
+    let mut buf = [0u8; 4];
+    again.read_into(0, &mut buf).expect("read");
+    assert_eq!(&buf, b"kept");
+    drop(again);
+    let _ = fs::remove_file(&path);
+}
+
+#[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+#[test]
+fn drop_does_not_wait_for_a_leaked_mutable_view() {
+    drop_after_leaking("flusher_leaked_write", |mmap| {
+        std::mem::forget(mmap.as_slice_mut(0, 16).expect("view"));
+    });
+}
+
+#[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+#[test]
+fn drop_does_not_wait_for_a_leaked_view() {
+    drop_after_leaking("flusher_leaked_read", |mmap| {
+        std::mem::forget(mmap.as_slice(0, 16).expect("view"));
+    });
 }
