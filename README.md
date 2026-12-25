@@ -81,7 +81,7 @@ fn main() -> Result<(), mmap_io::MmapIoError> {
 |-------------|-----------------------------------------------------------------------------------------------------|
 | `async`     | Runtime-agnostic async helpers via the `blocking` crate. Works on tokio, smol, async-std, or any executor. |
 | `bytes`     | `bytes::Bytes` conversion for plugging into the hyper/tower/tonic/axum/reqwest ecosystem. |
-| `advise`    | Memory hinting via `madvise`/`posix_madvise` (Unix) or `PrefetchVirtualMemory` (Windows).            |
+| `advise`    | Memory hinting via `madvise` (Unix) or `PrefetchVirtualMemory` (Windows).            |
 | `iterator`  | Iterator-based access to memory chunks or pages with zero-copy reads.                                |
 | `hugepages` | Transparent huge page hint (`madvise(MADV_HUGEPAGE)`) on Linux RW mappings, and `AnonymousMmap::with_huge_pages` (`MAP_HUGETLB` with a fallback to the hint); no effect on other platforms. |
 | `cow`       | Copy-on-Write mapping mode: read-only by default, or (opt-in) writable private per-process views whose changes never reach the file. |
