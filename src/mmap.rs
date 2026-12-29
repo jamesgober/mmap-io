@@ -351,7 +351,15 @@ impl NewFile {
 /// The body of `MemoryMappedFile::flush_rw`, on the shared state, so
 /// the `EveryMillis` worker can flush without holding a
 /// `MemoryMappedFile` handle (see `Drop for MemoryMappedFile`).
-fn flush_rw_inner(inner: &Inner, lock: &MapLock<RawMmapMut>) -> Result<()> {
+///
+/// Where the flush needs the read guard, it waits for it until
+/// `cancelled` returns `true`; it then returns `Ok(false)` and has
+/// changed nothing (the bytes stay pending).
+fn flush_rw_inner(
+    inner: &Inner,
+    lock: &MapLock<RawMmapMut>,
+    cancelled: impl Fn() -> bool,
+) -> Result<bool> {
     // Lock order: the mapping's read guard first (where the OS call
     // needs the view), then `sync_lock`, as in `flush_range`. Waiting
     // for the read guard while holding `sync_lock` deadlocks: a
@@ -359,9 +367,11 @@ fn flush_rw_inner(inner: &Inner, lock: &MapLock<RawMmapMut>) -> Result<()> {
     // writer waits for that reader, and a read from a thread that holds
     // no read guard waits behind the waiting writer.
     #[cfg(not(target_os = "linux"))]
-    let guard = lock.read();
+    let Some(guard) = lock.read_unless(cancelled) else {
+        return Ok(false);
+    };
     #[cfg(target_os = "linux")]
-    let _ = lock;
+    let _ = (lock, cancelled);
     let _serial = inner
         .sync_lock
         .lock()
@@ -414,7 +424,7 @@ fn flush_rw_inner(inner: &Inner, lock: &MapLock<RawMmapMut>) -> Result<()> {
             .fetch_add(writes, Ordering::AcqRel);
         return Err(inner.record_flush_error(e.to_string()));
     }
-    Ok(())
+    Ok(true)
 }
 
 impl Inner {
@@ -1448,7 +1458,7 @@ impl MemoryMappedFile {
     ///   `fsync` on the file without it, which reports a full volume.
     /// - Other Unix: `msync(MS_SYNC)` under the read guard, as before.
     fn flush_rw(&self, lock: &MapLock<RawMmapMut>) -> Result<()> {
-        flush_rw_inner(&self.inner, lock)
+        flush_rw_inner(&self.inner, lock, || false).map(|_| ())
     }
 
     /// Async flush changes to disk. For read-only or COW mappings, this is a no-op.
@@ -3656,7 +3666,13 @@ fn time_based_flusher(inner: &Arc<Inner>, ms: u64) -> Option<crate::flush::TimeB
         // Flush through the shared state, not through a temporary
         // `MemoryMappedFile`: handles are counted in `Inner::handles`.
         match &inner.map {
-            MapVariant::Rw(lock) => flush_rw_inner(&inner, lock).is_ok(),
+            // The last drop joins this thread with no handle left. Only a
+            // leaked view (`mem::forget`) can hold the lock then, and it
+            // never lets go: stop waiting, or the drop never returns.
+            MapVariant::Rw(lock) => {
+                let last_drop = || inner.handles.load(Ordering::Acquire) == 0;
+                flush_rw_inner(&inner, lock, last_drop).unwrap_or(false)
+            }
             MapVariant::Ro(_) | MapVariant::Cow(_) => false,
         }
     })

@@ -1,6 +1,6 @@
 [package]
 name = "mmap-io"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2021"
 rust-version = "1.75"
 readme = "README.md"
@@ -90,9 +90,9 @@ default = ["advise", "iterator"]
 # Optional features
 async     = ["dep:blocking"] # Runtime-agnostic async helpers (works on tokio, smol, async-std)
 bytes     = ["dep:bytes"] # Conversions to/from `bytes::Bytes` for the async-networking ecosystem
-advise    = []            # Memory advise hints (madvise/posix_madvise, Prefetch on Windows)
+advise    = []            # Memory advise hints (madvise, PrefetchVirtualMemory on Windows)
 iterator  = []            # Iterator-based access (chunks/pages)
-hugepages = []            # Use MAP_HUGETLB / FILE_ATTRIBUTE_LARGE_PAGES
+hugepages = []            # Linux: MADV_HUGEPAGE hint; MAP_HUGETLB for anonymous mappings
 cow       = []            # Copy-on-Write mapping mode (private mappings)
 locking   = []            # Lock / Unlock memory pages (mlock/munlock, VirtualLock)
 atomic    = []            # Atomic memory views (u32/u64) with strict alignment checks

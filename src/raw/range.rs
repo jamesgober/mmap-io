@@ -195,6 +195,24 @@ pub(crate) fn flush_span(
     Ok(Some((aligned_start, abs_end - aligned_start)))
 }
 
+/// Widen a span from [`flush_span`] to whole blocks of `unit` bytes, for
+/// a mapping the OS can only treat in such blocks (explicit huge pages).
+///
+/// `unit` must be a power of two and `os_len`, the length of the OS
+/// mapping, a multiple of it; `start + count <= os_len`. The result then
+/// contains the span and stays inside the mapping.
+#[cfg(any(all(feature = "advise", unix), test))]
+pub(crate) fn widen(start: usize, count: usize, unit: usize, os_len: usize) -> (usize, usize) {
+    debug_assert!(unit.is_power_of_two() && os_len % unit == 0);
+    let first = start & !(unit - 1);
+    // Rounding up cannot pass `os_len`, itself a multiple of `unit`, so
+    // it cannot overflow either; `min` keeps that true if it were not.
+    let end = (start + count)
+        .checked_add(unit - 1)
+        .map_or(os_len, |n| (n & !(unit - 1)).min(os_len));
+    (first, end - first)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,6 +371,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn widen_exhaustive_small() {
+        let unit = 8;
+        for blocks in 1..4 {
+            let os_len = blocks * unit;
+            for start in 0..os_len {
+                for count in 1..=os_len - start {
+                    let (first, len) = widen(start, count, unit, os_len);
+                    assert_eq!((first % unit, len % unit), (0, 0));
+                    assert!(first <= start && start < first + unit);
+                    assert!(start + count <= first + len);
+                    assert!(first + len < start + count + unit);
+                    assert!(first + len <= os_len);
+                }
+            }
+        }
+        // A mapping that ends at the top of the address range.
+        let top = usize::MAX & !(unit - 1);
+        assert_eq!(widen(top - 1, 1, unit, top), (top - unit, unit));
     }
 
     #[test]
