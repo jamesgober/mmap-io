@@ -55,9 +55,9 @@ use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 
 #[cfg(mmap_io_loom)]
-use loom::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use loom::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 #[cfg(not(mmap_io_loom))]
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// A writer holds the lock.
 const X: u32 = 1 << 31;
@@ -75,6 +75,11 @@ const COUNT: u32 = P - 1;
 
 /// Reader slots per lock. Four under loom keeps the models small.
 const SLOTS: usize = if cfg!(mmap_io_loom) { 4 } else { 64 };
+/// The word a reader puts in its slot when it does not say which bytes it
+/// reads. With the `atomic` feature a reader can put its byte range there
+/// instead (`view_slots.rs`; never 0 or 1). The lock only asks whether a
+/// slot is 0.
+pub(crate) const NO_RANGE: usize = 1;
 /// Slots a reader tries, from its home slot, before counting in the word.
 const PROBES: usize = 4;
 /// A writer that revoked the bias keeps it off for this many times the
@@ -144,7 +149,7 @@ pub(crate) struct MapLock<T> {
     /// Nanoseconds (see `now_ns`) before which readers must not turn the
     /// bias back on.
     inhibit_until: AtomicU64,
-    slots: Box<[Padded<AtomicU32>]>,
+    slots: Box<[Padded<AtomicUsize>]>,
     data: UnsafeCell<T>,
 }
 
@@ -180,7 +185,7 @@ impl<T> MapLock<T> {
         Self {
             word: Padded(AtomicU32::new(0)),
             inhibit_until: AtomicU64::new(0),
-            slots: (0..SLOTS).map(|_| Padded(AtomicU32::new(0))).collect(),
+            slots: (0..SLOTS).map(|_| Padded(AtomicUsize::new(0))).collect(),
             data: UnsafeCell::new(data),
         }
     }
@@ -196,7 +201,15 @@ impl<T> MapLock<T> {
     /// may take a read guard while it already holds one.
     #[inline]
     pub(crate) fn read(&self) -> ReadGuard<'_, T> {
-        if let Some(slot) = self.fast_read() {
+        self.read_with(NO_RANGE)
+    }
+
+    /// [`read`](Self::read), with `word` (not 0) in the reader's slot. A
+    /// reader that found no slot is counted in the lock word instead and
+    /// its `word` is lost: see [`ReadGuard::in_slot`].
+    #[inline]
+    pub(crate) fn read_with(&self, word: usize) -> ReadGuard<'_, T> {
+        if let Some(slot) = self.fast_read(word) {
             return self.read_guard(slot);
         }
         self.slow_read()
@@ -207,7 +220,7 @@ impl<T> MapLock<T> {
     /// once per park timeout.
     #[cfg(any(not(target_os = "linux"), all(test, not(mmap_io_loom))))]
     pub(crate) fn read_unless(&self, cancelled: impl Fn() -> bool) -> Option<ReadGuard<'_, T>> {
-        if let Some(slot) = self.fast_read() {
+        if let Some(slot) = self.fast_read(NO_RANGE) {
             return Some(self.read_guard(slot));
         }
         self.slow_read_unless(cancelled)
@@ -215,8 +228,16 @@ impl<T> MapLock<T> {
 
     /// Shared access if it is available without waiting.
     #[inline]
+    #[cfg(all(test, not(mmap_io_loom)))]
     pub(crate) fn try_read(&self) -> Option<ReadGuard<'_, T>> {
-        if let Some(slot) = self.fast_read() {
+        self.try_read_with(NO_RANGE)
+    }
+
+    /// [`try_read`](Self::try_read), with `word` as in
+    /// [`read_with`](Self::read_with).
+    #[inline]
+    pub(crate) fn try_read_with(&self, word: usize) -> Option<ReadGuard<'_, T>> {
+        if let Some(slot) = self.fast_read(word) {
             return Some(self.read_guard(slot));
         }
         let blocking = if holds_a_read() { X } else { X | W };
@@ -315,7 +336,8 @@ impl<T> MapLock<T> {
     // ------------------------------------------------------- read paths
 
     #[inline]
-    fn fast_read(&self) -> Option<usize> {
+    fn fast_read(&self, word: usize) -> Option<usize> {
+        debug_assert_ne!(word, 0);
         let ok = |v: u32| v & (X | B) == B && (v & W == 0 || holds_a_read());
         if !ok(self.word.0.load(Ordering::Relaxed)) {
             return None;
@@ -326,7 +348,7 @@ impl<T> MapLock<T> {
             let slot = &self.slots[i].0;
             if slot.load(Ordering::Relaxed) == 0
                 && slot
-                    .compare_exchange(0, 1, hs::PUBLISH, Ordering::Relaxed)
+                    .compare_exchange(0, word, hs::PUBLISH, Ordering::Relaxed)
                     .is_ok()
             {
                 hs::handshake();
@@ -547,6 +569,13 @@ impl<T> MapLock<T> {
 
     // ----------------------------------------------- release and wakeup
 
+    /// The slot words, for the atomic side of the view registry
+    /// (`view_slots.rs`).
+    #[cfg(any(feature = "atomic", mmap_io_loom))]
+    pub(crate) fn slot_words(&self) -> impl Iterator<Item = &AtomicUsize> {
+        self.slots.iter().map(|s| &s.0)
+    }
+
     #[inline]
     fn release_slot(&self, i: usize) {
         self.slots[i].0.store(0, Ordering::Release);
@@ -632,6 +661,27 @@ impl<T> Deref for ReadGuard<'_, T> {
         // SAFETY: a read guard exists only while no write guard does
         // (module docs), so no `&mut T` is alive.
         unsafe { &*self.lock.data.get() }
+    }
+}
+
+#[cfg(any(feature = "atomic", mmap_io_loom))]
+impl<T> ReadGuard<'_, T> {
+    /// Whether this reader's word is in a slot, where a scan finds it.
+    #[inline]
+    pub(crate) fn in_slot(&self) -> bool {
+        self.slot < SLOTS
+    }
+
+    /// Replace the range in this reader's slot by [`NO_RANGE`]: it still
+    /// keeps writers out, but no longer says which bytes it reads.
+    pub(crate) fn clear_range(&self) {
+        if self.in_slot() {
+            // Release: an atomic view that waited for this range starts
+            // after the reads made under it.
+            self.lock.slots[self.slot]
+                .0
+                .store(NO_RANGE, Ordering::Release);
+        }
     }
 }
 
