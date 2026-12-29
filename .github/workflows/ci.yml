@@ -13,7 +13,8 @@ jobs:
   # Test suite on stable, on every OS, for the default feature set,
   # all features, no features, and each feature on its own. Each
   # feature has platform-specific code, so single-feature rows run on
-  # all three OSes too.
+  # all three OSes too. macOS runs the same rows in one job, `macos`
+  # below: a row added here must be added there.
   test:
     name: test (${{ matrix.os }}, ${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -21,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         name:
           - default
           - all-features
@@ -80,7 +81,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v5
 
@@ -92,6 +93,52 @@ jobs:
 
       - name: Build library (all features)
         run: cargo build --lib --all-features --locked
+
+  # The rows of `test` and `msrv` on macOS, one after another on one
+  # machine. As separate jobs they needed 13 machines per run; each ran
+  # for about a minute and a half, and GitHub cancelled those that found
+  # no machine after waiting for up to two hours. Every row runs even if
+  # an earlier one failed.
+  macos:
+    name: test (macos-latest, every feature row, MSRV 1.75)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests, every feature row
+        run: |
+          failed=""
+          row() {
+            name=$1
+            shift
+            echo "::group::$name"
+            cargo test "$@" || failed="$failed $name"
+            echo "::endgroup::"
+          }
+          row default
+          row all-features --all-features
+          row no-default-features --no-default-features
+          for f in advise iterator cow locking atomic watch async bytes hugepages; do
+            row "$f" --no-default-features --features "$f"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::failed rows:$failed"
+            exit 1
+          fi
+
+      - name: Install Rust 1.75
+        if: ${{ !cancelled() }}
+        uses: dtolnay/rust-toolchain@1.75
+
+      - name: Build library on 1.75 (default and all features)
+        if: ${{ !cancelled() }}
+        run: |
+          cargo +1.75 build --lib --locked
+          cargo +1.75 build --lib --all-features --locked
 
   # Benches must keep compiling; running them is bench-regression.yml's
   # job (on one machine, against a same-runner baseline).
