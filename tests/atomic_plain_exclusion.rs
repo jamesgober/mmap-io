@@ -268,3 +268,75 @@ fn racing_slices_and_atomics_never_overlap() {
     let made = atomics.join().expect("join");
     assert!(made > 0 || slices > 0);
 }
+
+/// Copies, plain views and atomic views of the same bytes from several
+/// threads at once: nobody waits forever, and an atomic view and a plain
+/// view of the same bytes never live together.
+#[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+#[test]
+fn copies_and_views_race_atomic_views_without_deadlock() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let map = MemoryMappedFile::create_rw(dir.path().join("race.bin"), 4096).expect("create");
+    let map = Arc::new(map);
+    let stop = Arc::new(AtomicBool::new(false));
+    let counts = Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
+    let (tx, rx) = mpsc::channel();
+    for t in 0..6 {
+        let (map, stop, counts, tx) = (
+            Arc::clone(&map),
+            Arc::clone(&stop),
+            Arc::clone(&counts),
+            tx.clone(),
+        );
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let done = match t % 3 {
+                    0 => {
+                        // Both halves are always written with one store.
+                        let mut buf = [0u8; 8];
+                        map.read_into(64, &mut buf).expect("read_into");
+                        assert_eq!(buf[..4], buf[4..], "torn read of an atomic");
+                        true
+                    }
+                    1 => match map.as_slice(64, 8) {
+                        Ok(view) => {
+                            let first = view.to_vec();
+                            std::hint::spin_loop();
+                            assert_eq!(&*view, &first[..], "bytes changed under a view");
+                            true
+                        }
+                        Err(_) => false,
+                    },
+                    _ => match map.atomic_u64(64) {
+                        Ok(cell) => {
+                            let n = counts[2].load(Ordering::Relaxed) & 0xffff_ffff;
+                            cell.store(n << 32 | n, Ordering::Relaxed);
+                            true
+                        }
+                        Err(_) => false,
+                    },
+                };
+                if done {
+                    counts[t % 3].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            let _ = tx.send(());
+        });
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    stop.store(true, Ordering::Relaxed);
+    for _ in 0..6 {
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("a thread hung or failed");
+    }
+    for (kind, n) in ["copies", "views", "atomic views"]
+        .iter()
+        .zip(counts.iter())
+    {
+        assert!(n.load(Ordering::Relaxed) > 0, "no {kind} got through");
+    }
+}

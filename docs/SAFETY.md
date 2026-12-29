@@ -405,29 +405,33 @@ atomic view and refuses:
   of the other element size (`InvalidMode`).
 
 Disjoint ranges never conflict. Copying reads (`read_into`,
-`read_bytes`, `MmapReader`, snapshots) do not register; they hold the
-registry's atomic-set read lock for the copy, so no atomic view can
-appear under them, and read bytes under an existing atomic view with
-atomic loads of that view's element size (`copy_out`). `touch_pages`
-does the same per page.
+`read_bytes`, `MmapReader`, snapshots) publish their range for the
+length of the copy, and a new atomic view of those bytes waits for the
+copy to end. If atomic views are already live, the copy instead holds
+the registry's atomic-set read lock, so no atomic view can appear under
+it, and reads bytes under an existing atomic view with atomic loads of
+that view's element size (`copy_out`). `touch_pages` does the same per
+page.
 
-Registration protocol: plain views go into per-thread shards
-(`Mutex<Slab>`) and then load an `atomic_live` counter; only when it
-is non-zero do they read-lock the atomic set and check for overlap.
-Atomic views write-lock the atomic set, increment the counter, then
-lock and scan every shard. Because both sides take the plain view's
-shard mutex, one of them goes first: if the plain view does, the
-atomic scan sees it; if the atomic view does, its increment
-happens-before the plain view's counter load, which sends the plain
-view to the locked check. At most one of a conflicting pair succeeds
-(rarely both fail, which is a spurious `InvalidMode`, never an
-overlap). The module docs carry the full argument; unit tests race the
-two sides.
+Registration protocol: a plain view or copy publishes its range in one
+atomic word, then loads an `atomic_live` counter; only when it is
+non-zero does it read-lock the atomic set and check for overlap. The
+word is the slot that the view's own read guard already occupies in the
+mapping's lock (`src/map_lock.rs`), or, if the guard has no slot or the
+range does not fit in the word, a slot of the registry
+(`src/view_slots.rs`) or an overflow shard behind a mutex. An atomic
+view write-locks the atomic set, increments the counter, then scans all
+of those places. Each side writes before it reads, and the two are
+ordered so that at least one sees the other. At most one of a
+conflicting pair succeeds (rarely both fail, which is a spurious
+`InvalidMode`, never an overlap). The module docs carry the full
+argument; loom models check both sides, including models that must fail
+when a step is left out, and tests race them on real mappings.
 
 Without the `atomic` feature no atomic view can exist and the registry
 compiles to nothing, so plain views cost exactly what they did in 1.0.
-With it, each RW / writable COW plain view costs one shard lock to
-register and one to deregister (see `docs/PERFORMANCE.md`).
+With it, a RW / writable COW plain view normally needs no locked
+instruction beyond the one its read guard takes anyway.
 
 What it does not cover: raw pointers (`as_ptr` / `as_mut_ptr`), and
 other mappings of the same file in another process, or in this process

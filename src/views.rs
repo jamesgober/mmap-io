@@ -30,9 +30,11 @@
 //!
 //! # Protocol
 //!
-//! Plain views and copies are published in lock-free slots
-//! (`view_slots.rs`); a plain view that finds no free slot goes to one
-//! of the overflow shards (each a `Mutex<Slab>`). Atomic views live in
+//! Plain views and copies are published in lock-free slots: the slot of
+//! their own read guard in the mapping's lock, or, if the guard has none
+//! or the range does not fit, one of the registry's (`view_slots.rs`). A
+//! plain view that finds no free slot there goes to one of the overflow
+//! shards (each a `Mutex<Slab>`). Atomic views live in
 //! one `RwLock<AtomicSet>`, with their number mirrored in the slot
 //! table's count.
 //!
@@ -44,7 +46,7 @@
 //!   read-locks the atomic set and, on overlap, removes its entry again
 //!   and fails.
 //! - Atomic registration write-locks the atomic set, increments the
-//!   count, then scans every slot (failing on an overlapping view,
+//!   count, then scans every slot of the lock and the registry (failing on an overlapping view,
 //!   waiting for an overlapping copy) and locks every shard in turn and
 //!   scans it. On overlap it decrements the count and fails; otherwise
 //!   it inserts its entry before releasing the write lock.
@@ -67,11 +69,13 @@
 //! None of these locks is held while user code runs. An atomic
 //! registration may wait for a published copy while it holds the atomic
 //! set's write lock; a copy in a slot holds no registry lock and runs no
-//! user code, so that wait always ends.
+//! user code, so that wait always ends. A copy whose range is in its
+//! guard's slot withdraws the range before it takes the atomic set's
+//! lock, for the same reason.
 
 #[cfg(feature = "atomic")]
 pub(crate) use imp::AtomicReg;
-pub(crate) use imp::{PlainReg, ViewRegistry};
+pub(crate) use imp::{copy_word, view_word, PlainReg, ViewRegistry};
 
 /// Why a view could not be registered. Turned into
 /// `MmapIoError::InvalidMode` by the callers.
@@ -147,7 +151,22 @@ mod imp {
     use parking_lot::{Mutex, RwLock};
 
     use super::{plain_copy, touch_byte, Conflict};
-    use crate::view_slots::{Kind, SlotTable};
+    use crate::map_lock::{MapLock, ReadGuard, NO_RANGE};
+    use crate::view_slots::{range_word, Kind, SlotTable, SlotWord};
+
+    /// What a reader that will lend `[offset, offset + len)` puts in its
+    /// slot of the mapping's lock (`MapLock::read_with`), so that an
+    /// atomic view finds the range there. `NO_RANGE` if it does not fit.
+    #[inline]
+    pub(crate) fn view_word(offset: u64, len: u64) -> usize {
+        range_word(offset, len, Kind::View)
+    }
+
+    /// As [`view_word`], for a reader that copies the range out.
+    #[inline]
+    pub(crate) fn copy_word(offset: u64, len: u64) -> usize {
+        range_word(offset, len, Kind::Copy)
+    }
 
     /// Number of plain-view shards. Each thread registers its plain
     /// views in one shard, so concurrent readers rarely share a lock.
@@ -244,8 +263,47 @@ mod imp {
             Self::default()
         }
 
-        /// Register a plain view of `[start, end)`. Fails if the range
-        /// overlaps a live atomic view.
+        /// Register a plain view of `[start, end)` read under `guard`,
+        /// which was taken with `word` (see [`view_word`]). Fails if the
+        /// range overlaps a live atomic view.
+        ///
+        /// If the guard's own slot holds the range there is nothing to
+        /// add: the view lives no longer than the guard.
+        #[inline]
+        pub(crate) fn register_view<T>(
+            &self,
+            guard: &ReadGuard<'_, T>,
+            word: usize,
+            start: usize,
+            end: usize,
+        ) -> Result<PlainReg<'_>, Conflict> {
+            if word == NO_RANGE || !guard.in_slot() {
+                return self.register_plain(start, end);
+            }
+            if !self.slots.none_live_after_publish() {
+                self.refuse_under_atomics(start, end)?;
+            }
+            Ok(PlainReg {
+                registry: self,
+                at: At::GUARD,
+            })
+        }
+
+        /// Fails if `[start, end)` overlaps a live atomic view.
+        fn refuse_under_atomics(&self, start: usize, end: usize) -> Result<(), Conflict> {
+            let atomics = self.atomics.read();
+            if atomics
+                .entries
+                .iter()
+                .any(|a| overlaps(a.start, a.end, start, end))
+            {
+                return Err(Conflict::AtomicLive);
+            }
+            Ok(())
+        }
+
+        /// Register a plain view of `[start, end)` in this registry's own
+        /// slots. Fails if the range overlaps a live atomic view.
         pub(crate) fn register_plain(
             &self,
             start: usize,
@@ -277,25 +335,41 @@ mod imp {
                 }
                 reg
             };
-            let atomics = self.atomics.read();
-            if atomics
-                .entries
-                .iter()
-                .any(|a| overlaps(a.start, a.end, start, end))
-            {
-                drop(atomics);
-                // Dropping `reg` removes the entry again.
-                return Err(Conflict::AtomicLive);
-            }
+            // On failure dropping `reg` removes the entry again.
+            self.refuse_under_atomics(start, end)?;
             Ok(reg)
         }
 
         /// Register an atomic view of `[start, end)` with elements of
         /// `size` bytes. Fails if the range overlaps a live plain view
         /// or a live atomic view with a different element size. An
-        /// empty range registers nothing.
+        /// empty range registers nothing. `lock` is the lock of this
+        /// registry's mapping, whose slots hold ranges too.
+        pub(crate) fn register_atomic_view<T>(
+            &self,
+            lock: &MapLock<T>,
+            start: usize,
+            end: usize,
+            size: usize,
+        ) -> Result<AtomicReg<'_>, Conflict> {
+            self.register_atomic_over(lock.slot_words(), start, end, size)
+        }
+
+        /// [`register_atomic_view`](Self::register_atomic_view) without a
+        /// lock, for tests of the registry alone.
+        #[cfg(test)]
         pub(crate) fn register_atomic(
             &self,
+            start: usize,
+            end: usize,
+            size: usize,
+        ) -> Result<AtomicReg<'_>, Conflict> {
+            self.register_atomic_over(std::iter::empty(), start, end, size)
+        }
+
+        fn register_atomic_over<'s>(
+            &self,
+            lock_slots: impl Iterator<Item = &'s SlotWord>,
             start: usize,
             end: usize,
             size: usize,
@@ -319,7 +393,11 @@ mod imp {
             // module docs. Plain views registered after the announcement
             // either show up in the scan or see the count and wait for
             // the write lock.
-            if self.slots.announce_and_scan(start, end).is_err() {
+            if self
+                .slots
+                .announce_and_scan(lock_slots, start, end)
+                .is_err()
+            {
                 return Err(Conflict::PlainLive);
             }
             if self
@@ -342,6 +420,41 @@ mod imp {
                 registry: self,
                 id: Some(id),
             })
+        }
+
+        /// [`copy_out`](Self::copy_out) under `guard`, which was taken
+        /// with `word` (see [`copy_word`]). The caller must drop the
+        /// guard soon after, without running user code: an atomic view of
+        /// the range waits for it.
+        ///
+        /// # Safety
+        ///
+        /// As for `copy_out`, with `guard` as the read guard.
+        #[inline]
+        pub(crate) unsafe fn copy_under<T>(
+            &self,
+            guard: &ReadGuard<'_, T>,
+            word: usize,
+            base: *const u8,
+            start: usize,
+            dst: &mut [u8],
+        ) {
+            if word == NO_RANGE || !guard.in_slot() {
+                // SAFETY: caller contract.
+                return unsafe { self.copy_out(base, start, dst) };
+            }
+            if self.slots.none_live_after_publish() {
+                // SAFETY: caller contract for the range and the read
+                // guard; no atomic view covers any of it while the
+                // guard's slot holds the range.
+                return unsafe { plain_copy(base, start, start + dst.len(), start, dst) };
+            }
+            // Withdraw the range before waiting for the atomic set: an
+            // atomic registration holds that lock while it waits for
+            // overlapping copies to end.
+            guard.clear_range();
+            // SAFETY: caller contract.
+            unsafe { self.copy_beside_atomics(base, start, dst) };
         }
 
         /// Copy `dst.len()` bytes starting at mapping offset `start`
@@ -373,6 +486,17 @@ mod imp {
                 }
                 self.slots.release(slot);
             }
+            // SAFETY: caller contract.
+            unsafe { self.copy_beside_atomics(base, start, dst) };
+        }
+
+        /// [`copy_out`](Self::copy_out) when atomic views may be live.
+        ///
+        /// # Safety
+        ///
+        /// As for `copy_out`.
+        unsafe fn copy_beside_atomics(&self, base: *const u8, start: usize, dst: &mut [u8]) {
+            let end = start + dst.len();
             // Held for the whole copy: no atomic view can be created
             // over the bytes being copied plainly.
             let atomics = self.atomics.read();
@@ -521,11 +645,13 @@ mod imp {
     /// Where a plain view is registered, in one word so that a
     /// `MappedSlice` stays small: a lock-free slot (`view_slots.rs`) as
     /// `slot << 1`, or an overflow shard's slab entry as
-    /// `(slot * SHARDS + shard) << 1 | 1`.
+    /// `(slot * SHARDS + shard) << 1 | 1`, or `GUARD` when the slot of
+    /// the view's own read guard holds the range.
     #[derive(Clone, Copy)]
     struct At(usize);
 
     impl At {
+        const GUARD: Self = Self(usize::MAX);
         #[inline]
         fn slot(slot: usize) -> Self {
             Self(slot << 1)
@@ -546,7 +672,9 @@ mod imp {
         #[inline]
         fn drop(&mut self) {
             let At(at) = self.at;
-            if at & 1 == 0 {
+            if at == At::GUARD.0 {
+                // The guard releases its slot.
+            } else if at & 1 == 0 {
                 self.registry.slots.release(at >> 1);
             } else {
                 self.registry.remove_from_shard(at >> 1);
@@ -717,6 +845,19 @@ mod imp {
     use std::marker::PhantomData;
 
     use super::{plain_copy, touch_byte, Conflict};
+    use crate::map_lock::{ReadGuard, NO_RANGE};
+
+    /// No ranges to announce: every reader is just a reader.
+    #[inline]
+    pub(crate) fn view_word(_offset: u64, _len: u64) -> usize {
+        NO_RANGE
+    }
+
+    /// See [`view_word`].
+    #[inline]
+    pub(crate) fn copy_word(_offset: u64, _len: u64) -> usize {
+        NO_RANGE
+    }
 
     /// Without the `atomic` feature no atomic view can exist, so there
     /// is nothing to track: registration always succeeds and costs
@@ -739,12 +880,32 @@ mod imp {
         }
 
         #[inline]
-        pub(crate) fn register_plain(
+        pub(crate) fn register_view<T>(
             &self,
+            _guard: &ReadGuard<'_, T>,
+            _word: usize,
             _start: usize,
             _end: usize,
         ) -> Result<PlainReg<'_>, Conflict> {
             Ok(PlainReg::untracked())
+        }
+
+        /// See the `atomic`-feature version; here every byte is plain.
+        ///
+        /// # Safety
+        ///
+        /// As for [`copy_out`](Self::copy_out).
+        #[inline]
+        pub(crate) unsafe fn copy_under<T>(
+            &self,
+            _guard: &ReadGuard<'_, T>,
+            _word: usize,
+            base: *const u8,
+            start: usize,
+            dst: &mut [u8],
+        ) {
+            // SAFETY: caller contract.
+            unsafe { self.copy_out(base, start, dst) };
         }
 
         /// See the `atomic`-feature version; here every byte is plain.

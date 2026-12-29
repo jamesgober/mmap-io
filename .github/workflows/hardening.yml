@@ -80,7 +80,7 @@ jobs:
         run: |
           count=$(cargo test --release --lib loom_tests -- --list | grep -c ': test$')
           echo "$count models"
-          test "$count" -ge 13
+          test "$count" -ge 16
           cargo test --release --lib loom_tests
 
   # A short libFuzzer run per target catches harness rot and shallow
@@ -271,6 +271,7 @@ jobs:
           --test raw_concurrency
           --test soundness_regressions
           --test atomic_view_resize_safety
+          --test atomic_plain_exclusion
 
   # AddressSanitizer (with LeakSanitizer) over the unit and integration
   # tests: out-of-bounds and use-after-free on the heap, stack and

@@ -24,6 +24,15 @@
 //!   set's lock, as before, to check for overlap (plain view) or to copy
 //!   the bytes of atomic views with atomic loads (copy).
 //!
+//! **One publish for lock and range.** A view or copy also needs a read
+//! guard, and a guard on the lock's fast path already sits in a slot of
+//! its own. So the range usually goes there: the reader puts
+//! [`range_word`] in the lock's slot (`MapLock::read_with`) instead of a
+//! bare mark, and then checks the number of live atomic views. The atomic
+//! side scans the lock's slots as well as the ones here. A reader that
+//! the lock counted in its word instead of a slot, or whose range does
+//! not fit, uses the slots here.
+//!
 //! A slot is one word holding the whole range: on 64-bit targets 40 bits
 //! of start, 22 bits of length and 2 bits of kind (on 32-bit targets 20,
 //! 10 and 2). Publishing is one compare-and-swap from free, releasing one
@@ -38,6 +47,9 @@ use loom::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(not(mmap_io_loom))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// A slot word, here and in the mapping's lock (loom's type under loom).
+pub(crate) type SlotWord = AtomicUsize;
+
 /// Slots per registry. Two under loom keeps the models small.
 const SLOTS: usize = if cfg!(mmap_io_loom) { 2 } else { 64 };
 /// Slots a caller tries, from its home slot, before giving up.
@@ -47,6 +59,9 @@ const PROBES: usize = if cfg!(mmap_io_loom) { 2 } else { 4 };
 const FREE: usize = 0;
 /// The low two bits: what the slot holds.
 const KIND_BITS: u32 = 2;
+/// Kind 1 is not used here: a word of 1 in a slot of the mapping's lock
+/// is a reader that gives no range (`map_lock::NO_RANGE`).
+///
 /// A plain view lives over the range.
 const VIEW: usize = 2;
 /// A copy is reading the range; it ends without running user code.
@@ -64,6 +79,19 @@ fn pack(start: usize, end: usize, kind: usize) -> Option<usize> {
         return None;
     }
     Some(start << (KIND_BITS + LEN_BITS) | len << KIND_BITS | kind)
+}
+
+/// The word for `[offset, offset + len)` in the reader slot of the
+/// mapping's lock, or `NO_RANGE` if the range does not fit.
+#[inline]
+pub(crate) fn range_word(offset: u64, len: u64, kind: Kind) -> usize {
+    let range = usize::try_from(offset)
+        .ok()
+        .zip(usize::try_from(len).ok())
+        .and_then(|(start, len)| Some((start, start.checked_add(len)?)));
+    range
+        .and_then(|(start, end)| pack(start, end, kind.bits()))
+        .unwrap_or(crate::map_lock::NO_RANGE)
 }
 
 /// `(start, end, kind)` of a non-free slot word.
@@ -114,6 +142,16 @@ pub(crate) enum Kind {
     Copy,
 }
 
+impl Kind {
+    #[inline]
+    fn bits(self) -> usize {
+        match self {
+            Kind::View => VIEW,
+            Kind::Copy => COPY,
+        }
+    }
+}
+
 /// An atomic view overlaps a published plain view.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ViewOverlap;
@@ -136,6 +174,27 @@ fn overlaps(a0: usize, a1: usize, b0: usize, b1: usize) -> bool {
     a0 < b1 && b0 < a1
 }
 
+/// Whether a slot holds no plain view of any byte of `[start, end)`.
+/// Waits for a copy of such bytes: it ends without running user code.
+fn clear_of(slot: &AtomicUsize, start: usize, end: usize) -> bool {
+    let mut waits = 0u32;
+    loop {
+        let w = slot.load(hs::CHECK);
+        if w == FREE || w == crate::map_lock::NO_RANGE {
+            return true;
+        }
+        let (a, b, kind) = unpack(w);
+        if !overlaps(a, b, start, end) {
+            return true;
+        }
+        if kind == VIEW {
+            return false;
+        }
+        waits += 1;
+        snooze(waits);
+    }
+}
+
 impl SlotTable {
     pub(crate) fn new() -> Self {
         Self {
@@ -152,14 +211,7 @@ impl SlotTable {
     /// published until [`release`](Self::release).
     #[inline]
     pub(crate) fn publish(&self, start: usize, end: usize, kind: Kind) -> Option<(usize, bool)> {
-        let word = pack(
-            start,
-            end,
-            match kind {
-                Kind::View => VIEW,
-                Kind::Copy => COPY,
-            },
-        )?;
+        let word = pack(start, end, kind.bits())?;
         let home = crate::map_lock::thread_index() % SLOTS;
         for probe in 0..PROBES {
             let i = (home + probe) % SLOTS;
@@ -184,6 +236,14 @@ impl SlotTable {
         self.slots[i].0.store(FREE, Ordering::Release);
     }
 
+    /// After a reader published its range in a slot of the mapping's lock
+    /// ([`range_word`]): whether no atomic view is live. The lock's own
+    /// handshake ran after the publish, so one publish serves both.
+    #[inline]
+    pub(crate) fn none_live_after_publish(&self) -> bool {
+        self.atomic_live.load(hs::CHECK) == 0
+    }
+
     /// Whether an atomic view is announced. For the overflow shards,
     /// whose mutex orders this load after any announcement that missed
     /// the shard's entry (see "Protocol" in `views.rs`).
@@ -192,38 +252,30 @@ impl SlotTable {
         self.atomic_live.load(Ordering::SeqCst) != 0
     }
 
-    /// Announce an atomic view of `[start, end)`, then scan the slots.
+    /// Announce an atomic view of `[start, end)`, then scan the slots:
+    /// `lock_slots`, those of the mapping's lock, and this table's.
     /// Fails if a published plain view overlaps; waits for overlapping
     /// copies to end. On failure the announcement is withdrawn; on
     /// success it stays until [`retire`](Self::retire).
     ///
     /// The caller serializes atomic registrations (the atomic set's
     /// write lock) and scans its overflow shards after this succeeds.
-    pub(crate) fn announce_and_scan(&self, start: usize, end: usize) -> Result<(), ViewOverlap> {
+    pub(crate) fn announce_and_scan<'s>(
+        &self,
+        lock_slots: impl Iterator<Item = &'s AtomicUsize>,
+        start: usize,
+        end: usize,
+    ) -> Result<(), ViewOverlap> {
         self.atomic_live.fetch_add(1, hs::ANNOUNCE);
         hs::handshake();
-        for slot in self.slots.iter() {
-            let mut waits = 0u32;
-            loop {
-                let w = slot.0.load(hs::CHECK);
-                if w == FREE {
-                    break;
-                }
-                let (a, b, kind) = unpack(w);
-                if !overlaps(a, b, start, end) {
-                    break;
-                }
-                if kind == VIEW {
-                    self.retire();
-                    return Err(ViewOverlap);
-                }
-                // A copy over these bytes: it ends without running user
-                // code, so wait for it.
-                waits += 1;
-                snooze(waits);
-            }
+        let mut own_slots = self.slots.iter().map(|s| &s.0);
+        let mut lock_slots = lock_slots;
+        if lock_slots.all(|s| clear_of(s, start, end)) && own_slots.all(|s| clear_of(s, start, end))
+        {
+            return Ok(());
         }
-        Ok(())
+        self.retire();
+        Err(ViewOverlap)
     }
 
     /// Withdraw one announcement (an atomic view ended or failed).
@@ -269,14 +321,19 @@ mod tests {
         let t = SlotTable::new();
         let (v, clear) = t.publish(0, 16, Kind::View).expect("slot");
         assert!(clear, "no atomic view yet");
-        assert_eq!(t.announce_and_scan(8, 24), Err(ViewOverlap));
+        assert_eq!(
+            t.announce_and_scan(std::iter::empty(), 8, 24),
+            Err(ViewOverlap)
+        );
         assert_eq!(t.atomic_count(), 0, "a failed announcement is withdrawn");
-        t.announce_and_scan(16, 24).expect("disjoint");
+        t.announce_and_scan(std::iter::empty(), 16, 24)
+            .expect("disjoint");
         let (w, clear) = t.publish(16, 32, Kind::View).expect("slot");
         assert!(!clear, "an atomic view is live: the caller must check");
         t.release(w);
         t.release(v);
-        t.announce_and_scan(0, 16).expect("view released");
+        t.announce_and_scan(std::iter::empty(), 0, 16)
+            .expect("view released");
         t.retire();
         t.retire();
         assert_eq!(t.atomic_count(), 0);
@@ -307,6 +364,25 @@ mod tests {
     }
 
     #[test]
+    fn range_words_never_look_free_or_rangeless() {
+        use crate::map_lock::NO_RANGE;
+        for (offset, len) in [(0, 0), (0, 1), (4096, 64), (1 << 20, 100)] {
+            for kind in [Kind::View, Kind::Copy] {
+                let w = range_word(offset, len, kind);
+                if w != NO_RANGE {
+                    let (start, end, bits) = unpack(w);
+                    assert_eq!((start as u64, (end - start) as u64), (offset, len));
+                    assert_eq!(bits, kind.bits());
+                    assert!(w > NO_RANGE);
+                }
+            }
+        }
+        for (offset, len) in [(u64::MAX, 1), (1, u64::MAX), (0, 1 << 40), (1 << 60, 8)] {
+            assert_eq!(range_word(offset, len, Kind::View), NO_RANGE);
+        }
+    }
+
+    #[test]
     fn released_slots_are_reused_and_probes_are_bounded() {
         let t = SlotTable::new();
         let held: Vec<_> = (0..PROBES)
@@ -329,7 +405,7 @@ mod tests {
         let t = Arc::new(SlotTable::new());
         let (c, _) = t.publish(0, 64, Kind::Copy).expect("slot");
         let t2 = Arc::clone(&t);
-        let atomic = std::thread::spawn(move || t2.announce_and_scan(0, 8));
+        let atomic = std::thread::spawn(move || t2.announce_and_scan(std::iter::empty(), 0, 8));
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(
             !atomic.is_finished(),
@@ -354,7 +430,7 @@ mod loom_tests {
         loom::model(|| {
             let t = Arc::new(SlotTable::new());
             let t2 = Arc::clone(&t);
-            let h = thread::spawn(move || t2.announce_and_scan(8, 16).is_ok());
+            let h = thread::spawn(move || t2.announce_and_scan(std::iter::empty(), 8, 16).is_ok());
             let view_ok = match t.publish(0, 16, Kind::View) {
                 // The registry would now check the atomic set and, with
                 // an overlapping atomic view in it, fail.
@@ -381,7 +457,7 @@ mod loom_tests {
             let d = Arc::new(Data(UnsafeCell::new(0)));
             let (t2, d2) = (Arc::clone(&t), Arc::clone(&d));
             let h = thread::spawn(move || {
-                if t2.announce_and_scan(0, 8).is_ok() {
+                if t2.announce_and_scan(std::iter::empty(), 0, 8).is_ok() {
                     // Stands in for the atomic view's store.
                     d2.0.with_mut(|p| unsafe { *p = 1 });
                 }
@@ -404,12 +480,85 @@ mod loom_tests {
             let t = Arc::new(SlotTable::new());
             let (i, _) = t.publish(0, 8, Kind::View).unwrap();
             let t2 = Arc::clone(&t);
-            let h = thread::spawn(move || t2.announce_and_scan(100, 108).is_ok());
+            let h =
+                thread::spawn(move || t2.announce_and_scan(std::iter::empty(), 100, 108).is_ok());
             t.release(i);
             if let Some((j, _)) = t.publish(200, 208, Kind::View) {
                 t.release(j);
             }
             assert!(h.join().unwrap(), "disjoint atomic view refused");
+        });
+    }
+
+    /// A mapping lock whose bias is on, so that readers use its slots.
+    fn biased_lock() -> crate::map_lock::MapLock<()> {
+        let lock = crate::map_lock::MapLock::new(());
+        drop(lock.read());
+        lock
+    }
+
+    /// A view whose range is in the slot of its own read guard, against an
+    /// overlapping atomic view: `scan_lock` says whether the atomic side
+    /// looks at the lock's slots.
+    fn guarded_view_vs_atomic(scan_lock: bool) {
+        let s = Arc::new((biased_lock(), SlotTable::new()));
+        let s2 = Arc::clone(&s);
+        let h = thread::spawn(move || {
+            let _guard = s2.0.read();
+            let words = s2.0.slot_words().filter(|_| scan_lock);
+            s2.1.announce_and_scan(words, 8, 16).is_ok()
+        });
+        let word = range_word(0, 16, Kind::View);
+        let guard = s.0.read_with(word);
+        let view_ok = guard.in_slot() && s.1.none_live_after_publish();
+        let atomic_ok = h.join().unwrap();
+        drop(guard);
+        assert!(!(view_ok && atomic_ok), "overlapping views both registered");
+    }
+
+    #[test]
+    fn a_range_in_the_guards_slot_keeps_atomic_views_out() {
+        loom::model(|| guarded_view_vs_atomic(true));
+    }
+
+    /// The model above has teeth: an atomic side that does not scan the
+    /// lock's slots misses the view.
+    #[test]
+    #[should_panic(expected = "overlapping views both registered")]
+    fn the_models_catch_an_unscanned_lock() {
+        loom::model(|| guarded_view_vs_atomic(false));
+    }
+
+    /// A copy under a guard that holds its range: the atomic view waits
+    /// for the guard to go (or for the range to be withdrawn), and loom
+    /// checks the plain read against the atomic view's write.
+    #[test]
+    fn a_copy_under_its_guard_never_races() {
+        use loom::cell::UnsafeCell;
+        struct Data(UnsafeCell<u64>);
+        // SAFETY: accesses are ordered by the protocol under test (loom
+        // reports any that are not).
+        unsafe impl Sync for Data {}
+        loom::model(|| {
+            let s = Arc::new((biased_lock(), SlotTable::new(), Data(UnsafeCell::new(0))));
+            let s2 = Arc::clone(&s);
+            let h = thread::spawn(move || {
+                let _guard = s2.0.read();
+                if s2.1.announce_and_scan(s2.0.slot_words(), 0, 8).is_ok() {
+                    // Stands in for the atomic view's store.
+                    s2.2 .0.with_mut(|p| unsafe { *p = 1 });
+                }
+            });
+            let guard = s.0.read_with(range_word(0, 8, Kind::Copy));
+            if guard.in_slot() {
+                if s.1.none_live_after_publish() {
+                    let _ = s.2 .0.with(|p| unsafe { *p });
+                } else {
+                    guard.clear_range();
+                }
+            }
+            drop(guard);
+            h.join().unwrap();
         });
     }
 
