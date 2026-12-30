@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Documentation
 
 - `docs/SAFETY.md` (category 9) describes how views are registered since 1.4.0; it still described the mutexes that release replaced.
+- `docs/API.md` compares the raw layer with `memmap2` 0.9.12. The old table was measured against an earlier release and showed a lead that is mostly gone on Linux.
 
 ## [1.4.1] - 2026-12-29
 
