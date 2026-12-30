@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-30
+
+Patch release: faster reads and small writes. No API was added or changed.
+
 ### Performance
 
 - **Small writes take about half the time.** An 8-byte `update_region` took 15.2 / 18.5 ns and takes 8.3 / 9.8 ns, level with a `memmap2` 0.9.12 `MmapMut` behind a `std` `Mutex` (8.3 / 10.2 ns) (Windows 11 / Linux in WSL2, AMD Ryzen 9 9950X3D, rustc 1.95.0, release build, medians of 11 to 15 alternating rounds on a machine with other load). The count behind `pending_bytes()` was a third locked instruction per write; it now sits next to the lock word and is updated under the lock. The common path also inlines into the caller. Threads writing to their own regions gain too: 4 KiB writes on 16 threads 202 / 112 -> 147 / 73 ns per write, 8-byte writes on 32 threads 124 / 107 -> 106 / 60 ns. A `Mutex` around `memmap2` is still faster in that last case (74 / 53 ns). No API change.
@@ -1086,7 +1090,8 @@ impls. Everything is additive; no API breaks.
 - Basic README.
 
 <!-- LINK REFERENCE -->
-[Unreleased]: https://github.com/jamesgober/mmap-io/compare/v1.4.1...HEAD
+[Unreleased]: https://github.com/jamesgober/mmap-io/compare/v1.4.2...HEAD
+[1.4.2]: https://github.com/jamesgober/mmap-io/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/jamesgober/mmap-io/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/jamesgober/mmap-io/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/jamesgober/mmap-io/compare/v1.2.0...v1.3.0
