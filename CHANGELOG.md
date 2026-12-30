@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Performance
 
 - **Views and copying reads are faster with the `atomic` feature.** A view or copy of a writable mapping took two locked instructions, one for its read guard and one to publish its byte range for the check against atomic views. The range now goes into the guard's own slot. Measured on Windows 11 (AMD Ryzen 9 9950X3D, rustc 1.95.0, release build, ranges of four alternating runs on a machine with other load, before -> after): `as_slice` 64 B 22.6 to 23.7 -> 15.8 to 16.7 ns, `read_into` 8 B 16.2 to 17.3 -> 9.9 to 12.0 ns; on 16 threads 497 to 526 -> 665 to 780 M views/s and 564 to 700 -> 929 to 1028 M reads/s. The cost: creating and dropping an atomic view now also scans the lock's 64 slots and takes 129 to 184 ns instead of 116 to 137, so keep an atomic view instead of making one per operation. No change without the feature. No API change.
+- **`as_slice` on read-only mappings costs what `memmap2` costs.** Reading 8 bytes through a new view took 0.71 / 1.35 ns and takes 0.29 / 0.59 ns; `&map[a..b]` on `memmap2` 0.9.12 takes 0.30 / 0.65 ns in the same run (Windows 11 / Linux in WSL2, AMD Ryzen 9 9950X3D, rustc 1.95.0, release build, medians of 11 to 15 alternating rounds on a machine with other load). The view kept its bytes inside an enum, so every access checked which kind of view it was. Views of writable mappings cost the same as before. No API change.
 
 ### Documentation
 
