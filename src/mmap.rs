@@ -20,6 +20,7 @@ pub enum TouchHint {
 
 use std::{
     fs::{File, OpenOptions},
+    marker::PhantomData,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     sync::Arc,
@@ -3854,35 +3855,58 @@ impl std::ops::DerefMut for MappedSliceMut<'_> {
 /// can use it as a byte slice directly: indexing, iteration,
 /// `slice.len()`, `&slice[..]`, etc. all work.
 pub struct MappedSlice<'a> {
-    inner: MappedSliceInner<'a>,
+    view: HeldBytes<'a>,
 }
 
-enum MappedSliceInner<'a> {
-    /// RO: the mapping is immutable; we lend a direct slice.
-    Owned(&'a [u8]),
+/// The contents of a [`MappedSlice`]. A type of its own so that its `Drop`
+/// is not part of the public API.
+struct HeldBytes<'a> {
+    /// The bytes, computed once at construction. Kept outside `_hold` so
+    /// that reading them is a plain load, whatever keeps them valid.
+    bytes: *const [u8],
+    _hold: Hold<'a>,
+}
+
+/// What keeps the bytes of a [`HeldBytes`] readable while it lives.
+enum Hold<'a> {
+    /// RO: the mapping is immutable and outlives `'a`.
+    Borrowed(PhantomData<&'a [u8]>),
     /// RW / writable COW: the read guard keeps the mapping alive (and prevents
     /// `resize()` and writes from running) for the slice's lifetime,
     /// and the registration keeps atomic views off these bytes.
-    /// `bytes` is computed once at construction so `Deref` does no
-    /// range arithmetic or bounds checks.
     Guarded {
         _reg: PlainReg<'a>,
         _guard: ReadGuard<'a, RawMmapMut>,
-        bytes: *const [u8],
     },
     /// Owned copy of the bytes, used for iterator items that overlap a
     /// live atomic view: those bytes cannot be lent as `&[u8]`, so they
     /// are copied with atomic loads instead. Only exists when atomic
     /// views and iterators both do, so other builds pay nothing for it.
+    /// `HeldBytes::bytes` points to the copy and owns it: `Drop` frees it.
     #[cfg(all(feature = "atomic", feature = "iterator"))]
-    Snapshot(Box<[u8]>),
+    Snapshot,
+}
+
+#[cfg(all(feature = "atomic", feature = "iterator"))]
+impl Drop for HeldBytes<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if matches!(self._hold, Hold::Snapshot) {
+            // SAFETY: only `MappedSlice::snapshot` sets `Hold::Snapshot`,
+            // with `bytes` from `Box::into_raw`. Nothing changes either
+            // field, so the copy is freed once, here, and every borrow
+            // of it ended before `self` could be dropped.
+            drop(unsafe { Box::from_raw(self.bytes.cast_mut()) });
+        }
+    }
 }
 
 // SAFETY: `MappedSlice` only ever hands out `&[u8]` to bytes that no
 // one can mutate while it lives: RO mappings are immutable; for RW and
 // writable COW the held read guard excludes every writer and the
-// plain-view registration excludes atomic views of the same bytes. `Owned` holds
-// a `&[u8]` and `Snapshot` a `Box<[u8]>`, both `Send + Sync`.
+// plain-view registration excludes atomic views of the same bytes. `Borrowed`
+// stands for a `&[u8]` and `Snapshot` owns its heap copy like a
+// `Box<[u8]>`, both `Send + Sync`.
 // `Guarded` holds a `MapLock` read guard, which is `Send` and `Sync`
 // because `RawMmapMut` is `Send + Sync` (checked at compile time by
 // `_ASSERT_GUARDS_SEND_SYNC` below), plus a `PlainReg` (a shared reference to the
@@ -3912,7 +3936,10 @@ impl<'a> MappedSlice<'a> {
     #[inline]
     pub(crate) fn owned(slice: &'a [u8]) -> Self {
         Self {
-            inner: MappedSliceInner::Owned(slice),
+            view: HeldBytes {
+                bytes: slice,
+                _hold: Hold::Borrowed(PhantomData),
+            },
         }
     }
 
@@ -3931,19 +3958,24 @@ impl<'a> MappedSlice<'a> {
     ) -> Self {
         let bytes = sub_slice_ptr(&guard, range);
         Self {
-            inner: MappedSliceInner::Guarded {
-                _reg: reg,
-                _guard: guard,
+            view: HeldBytes {
                 bytes,
+                _hold: Hold::Guarded {
+                    _reg: reg,
+                    _guard: guard,
+                },
             },
         }
     }
 
-    /// Construct an owned copy (see `MappedSliceInner::Snapshot`).
+    /// Construct an owned copy (see `Hold::Snapshot`).
     #[cfg(all(feature = "atomic", feature = "iterator"))]
     pub(crate) fn snapshot(bytes: Box<[u8]>) -> Self {
         Self {
-            inner: MappedSliceInner::Snapshot(bytes),
+            view: HeldBytes {
+                bytes: Box::into_raw(bytes),
+                _hold: Hold::Snapshot,
+            },
         }
     }
 
@@ -3951,24 +3983,23 @@ impl<'a> MappedSlice<'a> {
     #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        match &self.inner {
-            MappedSliceInner::Owned(s) => s,
-            // SAFETY: `bytes` was derived from `&_guard[range]` at
-            // construction. While `_guard` (a read guard on the
-            // mapping's lock) is alive the mapping cannot be unmapped
-            // or remapped, and no `&mut` into it can exist, because
-            // `resize` and every `&mut`-producing path need the write
-            // lock. `_guard` lives exactly as long as `self`, and the
-            // returned borrow is tied to `&self`, so it cannot outlive
-            // the guard. Atomic views also hold read guards, but the
-            // `PlainReg` stored next to the guard makes the registry
-            // refuse any atomic view overlapping these bytes for as long
-            // as the slice lives (and the slice was only created because
-            // no such view existed), so nothing stores to them.
-            MappedSliceInner::Guarded { bytes, .. } => unsafe { &**bytes },
-            #[cfg(all(feature = "atomic", feature = "iterator"))]
-            MappedSliceInner::Snapshot(b) => b,
-        }
+        // SAFETY: `bytes` is valid for reads, and nothing writes the
+        // bytes, for as long as `_hold` lives, which is exactly as long
+        // as `self`; the returned borrow is tied to `&self`. Per case:
+        //
+        // - `Borrowed`: made from a `&'a [u8]` (`owned`).
+        // - `Guarded`: derived from the mapping in `_guard`, in bounds,
+        //   at construction. While that read guard is alive the mapping
+        //   cannot be unmapped or remapped, and no `&mut` into it can
+        //   exist, because `resize` and every `&mut`-producing path need
+        //   the write lock. Atomic views also hold read guards, but the
+        //   `PlainReg` stored next to the guard makes the registry
+        //   refuse any atomic view overlapping these bytes for as long
+        //   as the slice lives (and the slice was only created because
+        //   no such view existed), so nothing stores to them.
+        // - `Snapshot`: a heap copy that `self` owns and frees on drop;
+        //   nothing hands out a `&mut` to it.
+        unsafe { &*self.view.bytes }
     }
 
     /// Length of the slice in bytes.
@@ -4378,6 +4409,25 @@ pub(crate) mod race_probe {
 /// Creating calls that race with another mapping of the path. The hook
 /// runs between creating the file and claiming it, the window in which
 /// another thread can open, claim and use the new file.
+#[cfg(all(test, feature = "atomic", feature = "iterator"))]
+mod snapshot_tests {
+    use super::MappedSlice;
+
+    /// A copied view owns its bytes: they stay readable wherever the view
+    /// is moved, and are freed once. Runs under Miri, which checks both.
+    #[test]
+    fn a_snapshot_survives_moves_and_is_freed() {
+        let view = MappedSlice::snapshot(vec![1, 2, 3].into_boxed_slice());
+        let first = view.as_slice().as_ptr();
+        let moved = vec![view, MappedSlice::snapshot(Box::default())];
+        assert_eq!(&*moved[0], [1, 2, 3]);
+        assert_eq!(moved[0].as_slice().as_ptr(), first);
+        assert!(moved[1].is_empty());
+        let view = std::thread::spawn(move || moved).join().unwrap().remove(0);
+        assert_eq!(&*view, [1, 2, 3]);
+    }
+}
+
 #[cfg(test)]
 mod create_race_tests {
     use std::cell::RefCell;
