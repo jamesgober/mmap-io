@@ -143,9 +143,16 @@ mod hs {
 #[repr(align(128))]
 struct Padded<T>(T);
 
+/// The lock word, and the bytes written under write guards since the lock
+/// was made ([`WriteGuard::add_written`]; wraps). The count sits in the
+/// word's cache line, which a writer owns already, and is changed by a
+/// plain load and store: only the thread that holds `X` changes it.
+#[repr(align(128))]
+struct Word(AtomicU32, AtomicU64);
+
 /// The read-write lock of a writable mapping; see the module docs.
 pub(crate) struct MapLock<T> {
-    word: Padded<AtomicU32>,
+    word: Word,
     /// Nanoseconds (see `now_ns`) before which readers must not turn the
     /// bias back on.
     inhibit_until: AtomicU64,
@@ -183,7 +190,7 @@ pub(crate) struct WriteGuard<'a, T> {
 impl<T> MapLock<T> {
     pub(crate) fn new(data: T) -> Self {
         Self {
-            word: Padded(AtomicU32::new(0)),
+            word: Word(AtomicU32::new(0), AtomicU64::new(0)),
             inhibit_until: AtomicU64::new(0),
             slots: (0..SLOTS).map(|_| Padded(AtomicUsize::new(0))).collect(),
             data: UnsafeCell::new(data),
@@ -194,6 +201,12 @@ impl<T> MapLock<T> {
     #[cfg(test)]
     pub(crate) fn get_mut(&mut self) -> &mut T {
         self.data.get_mut()
+    }
+
+    /// Bytes counted by [`WriteGuard::add_written`] so far; wraps.
+    #[inline]
+    pub(crate) fn written(&self) -> u64 {
+        self.word.1.load(Ordering::Acquire)
     }
 
     /// Shared access. Waits while a writer holds the lock or waits for
@@ -639,6 +652,17 @@ impl<T> MapLock<T> {
 }
 
 impl<'a, T> WriteGuard<'a, T> {
+    /// Count `bytes` as written under this guard; see
+    /// [`MapLock::written`].
+    #[inline]
+    pub(crate) fn add_written(&mut self, bytes: u64) {
+        // No read-modify-write needed: this guard is the only one, and
+        // the lock orders it after the guard before it.
+        let written = &self.lock.word.1;
+        let sum = written.load(Ordering::Relaxed).wrapping_add(bytes);
+        written.store(sum, Ordering::Release);
+    }
+
     /// Turn exclusive access into shared access without letting a writer
     /// in between.
     pub(crate) fn downgrade(this: Self) -> ReadGuard<'a, T> {
@@ -1281,6 +1305,25 @@ mod loom_tests {
             let v = read(&lock);
             assert!(v == 0 || v == 1);
             t.join().unwrap();
+        });
+    }
+
+    /// `add_written` is a plain load and store, so the lock alone has to
+    /// keep two writers from losing each other's bytes; a thread without
+    /// the lock sees a sum that was true at some point.
+    #[test]
+    fn written_bytes_are_never_lost() {
+        loom::model(|| {
+            let lock = new_lock();
+            drop(lock.read()); // turns the bias on
+            let l2 = Arc::clone(&lock);
+            let t = thread::spawn(move || l2.write().add_written(1));
+            let seen = lock.written();
+            assert!(seen <= 1);
+            lock.write().add_written(2);
+            assert!(lock.written() >= 2);
+            t.join().unwrap();
+            assert_eq!(lock.written(), 3);
         });
     }
 
