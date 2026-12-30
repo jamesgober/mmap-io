@@ -3804,13 +3804,19 @@ impl std::ops::DerefMut for MappedSliceMut<'_> {
 /// can use it as a byte slice directly: indexing, iteration,
 /// `slice.len()`, `&slice[..]`, etc. all work.
 pub struct MappedSlice<'a> {
+    view: HeldBytes<'a>,
+}
+
+/// The contents of a [`MappedSlice`]. A type of its own so that its `Drop`
+/// is not part of the public API.
+struct HeldBytes<'a> {
     /// The bytes, computed once at construction. Kept outside `_hold` so
     /// that reading them is a plain load, whatever keeps them valid.
     bytes: *const [u8],
     _hold: Hold<'a>,
 }
 
-/// What keeps a [`MappedSlice`]'s bytes readable while it lives.
+/// What keeps the bytes of a [`HeldBytes`] readable while it lives.
 enum Hold<'a> {
     /// RO: the mapping is immutable and outlives `'a`.
     Borrowed(PhantomData<&'a [u8]>),
@@ -3825,13 +3831,13 @@ enum Hold<'a> {
     /// live atomic view: those bytes cannot be lent as `&[u8]`, so they
     /// are copied with atomic loads instead. Only exists when atomic
     /// views and iterators both do, so other builds pay nothing for it.
-    /// `MappedSlice::bytes` points to the copy and owns it: `Drop` frees it.
+    /// `HeldBytes::bytes` points to the copy and owns it: `Drop` frees it.
     #[cfg(all(feature = "atomic", feature = "iterator"))]
     Snapshot,
 }
 
 #[cfg(all(feature = "atomic", feature = "iterator"))]
-impl Drop for MappedSlice<'_> {
+impl Drop for HeldBytes<'_> {
     #[inline]
     fn drop(&mut self) {
         if matches!(self._hold, Hold::Snapshot) {
@@ -3879,8 +3885,10 @@ impl<'a> MappedSlice<'a> {
     #[inline]
     pub(crate) fn owned(slice: &'a [u8]) -> Self {
         Self {
-            bytes: slice,
-            _hold: Hold::Borrowed(PhantomData),
+            view: HeldBytes {
+                bytes: slice,
+                _hold: Hold::Borrowed(PhantomData),
+            },
         }
     }
 
@@ -3899,10 +3907,12 @@ impl<'a> MappedSlice<'a> {
     ) -> Self {
         let bytes = sub_slice_ptr(&guard, range);
         Self {
-            bytes,
-            _hold: Hold::Guarded {
-                _reg: reg,
-                _guard: guard,
+            view: HeldBytes {
+                bytes,
+                _hold: Hold::Guarded {
+                    _reg: reg,
+                    _guard: guard,
+                },
             },
         }
     }
@@ -3911,8 +3921,10 @@ impl<'a> MappedSlice<'a> {
     #[cfg(all(feature = "atomic", feature = "iterator"))]
     pub(crate) fn snapshot(bytes: Box<[u8]>) -> Self {
         Self {
-            bytes: Box::into_raw(bytes),
-            _hold: Hold::Snapshot,
+            view: HeldBytes {
+                bytes: Box::into_raw(bytes),
+                _hold: Hold::Snapshot,
+            },
         }
     }
 
@@ -3936,7 +3948,7 @@ impl<'a> MappedSlice<'a> {
         //   no such view existed), so nothing stores to them.
         // - `Snapshot`: a heap copy that `self` owns and frees on drop;
         //   nothing hands out a `&mut` to it.
-        unsafe { &*self.bytes }
+        unsafe { &*self.view.bytes }
     }
 
     /// Length of the slice in bytes.
