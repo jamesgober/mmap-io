@@ -2502,27 +2502,33 @@ space.
 ### Performance
 
 Access through `Deref` is a pointer and a length: no allocation, no
-lock, no syscall. Creating and releasing a mapping costs the same or
-less than `memmap2` (criterion medians, taken when 1.1.0 replaced it; the
-benchmark, `benches/raw_vs_memmap2.rs`, is in the history at `3733c81`):
+lock, no syscall. Creating and releasing a mapping compared with
+`memmap2` 0.9.12 (`mmap-io` 1.4.1, 2026-12-30, AMD Ryzen 9 9950X3D,
+Windows 11 on NTFS and Linux in WSL2 on ext4, rustc 1.95.0, release
+build; medians of 41 alternating rounds of 500 mappings, on a machine
+with other load):
 
 | Operation | Windows 11 `memmap2` | Windows 11 `raw` | Linux (WSL2) `memmap2` | Linux (WSL2) `raw` |
 |-----------|---------------------:|-----------------:|-----------------------:|-------------------:|
-| map + drop, 1 MiB read-only | 32.1 us | 16.4 us | 1.65 us | 1.63 us |
-| map + drop, 1 MiB read-write | 18.0 us | 17.0 us | 1.66 us | 1.59 us |
-| map + drop, 256 KiB window at offset 4097 | 21.9 us | 15.8 us | 3.80 us | 2.04 us |
-| map + drop, 1 MiB anonymous | 19.3 us | 12.1 us | 1.40 us | 1.24 us |
-| drop only, 1 MiB read-write | 2.68 us | 1.55 us | 1.28 us | 1.11 us |
-| dirty 1 page + durable flush, 4 KiB | 478 us | 481 us | 672 us | 661 us |
-| dirty 256 pages + durable flush, 1 MiB | 1.10 ms | 1.12 ms | 1.52 ms | 1.39 ms |
+| map + drop, 1 MiB read-only, file opened for reading | 16.5 us | 15.0 us | 4.6 us | 4.6 us |
+| map + drop, 1 MiB read-only, file opened for reading and writing | 28.2 us | 15.1 us | 4.4 us | 4.5 us |
+| map + drop, 1 MiB read-write | 16.1 us | 15.6 us | 4.5 us | 4.6 us |
+| map + drop, 256 KiB window at offset 4097 | 16.1 us | 12.8 us | 3.8 us | 4.4 us |
+| map + drop, 1 MiB anonymous | 18.2 us | 11.1 us | 4.0 us | 4.1 us |
 
-On Windows the read-only and anonymous paths are cheaper because
-`raw` creates the section with the final protection directly
-(`memmap2` probes write and execute access with two extra
-`CreateFileMappingW` calls and a `VirtualProtect`), does not duplicate
-the file handle for mappings that never flush, and caches the system
-granularity instead of calling `GetSystemInfo` on every drop. Flush
-cost is dominated by the disk on both platforms and is unchanged.
+- **Windows.** `raw` creates the section with the final protection
+  directly, where `memmap2` first probes what access the file handle
+  allows; that is the large difference for a read-only mapping of a file
+  opened for writing too. `raw` also does not duplicate the file handle
+  for mappings that never flush.
+- **Linux.** Both make the same `mmap` and `munmap` calls and cost the
+  same. A window with an explicit length costs `raw` one more `statx`
+  (about 0.6 us): it checks that the window ends inside the file and
+  returns an error if not, where `memmap2` returns a mapping that raises
+  `SIGBUS` on access.
+- **Flush.** Both make the same system calls, and the disk decides the
+  time: in alternating rounds, dirtying and flushing one page or 1 MiB
+  differed by less than 1% on both systems.
 
 <hr>
 <div align="right"><a href="#doc-top">&uarr; TOP</a></div>
@@ -2757,6 +2763,7 @@ for handle in handles {
 <br><br>
 
 ## Version History
+- **1.4.2**: `as_slice` on read-only mappings (default features) and small `update_region` writes cost what `memmap2` costs (alone and behind a `Mutex`); views of writable mappings are faster with the `atomic` feature. No API changes.
 - **1.4.1**: Dropping an `EveryMillis` mapping no longer hangs on a leaked view (Windows, macOS); `Sequential` and `Random` hints work on explicit huge pages (Linux). No API changes.
 - **1.4.0**: Fixes from a second full audit: an open that races with a resize no longer maps past the end of the file (1.3.0), a lost create race no longer deletes the file, `flush()` reports a full volume on macOS, and more; concurrent reads of one read-write mapping scale with threads. No API changes.
 - **1.3.0**: A failed flush stays failed: every later flush of the mapping returns `FlushFailed` until `clear_flush_error()`. `copy_mmap` refuses a mapped destination. Read-only accessors are inlined, an open asks for the file's metadata once, `update_region` does one atomic update fewer. Deprecated for 2.0: `current_len`, `TouchHint::Lazy`, `FlushPolicy::Manual`, `copy_mmap`, `delete_mmap`. Licensed under MIT OR Apache-2.0. No API removed.

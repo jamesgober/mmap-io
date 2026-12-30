@@ -20,6 +20,7 @@ pub enum TouchHint {
 
 use std::{
     fs::{File, OpenOptions},
+    marker::PhantomData,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     sync::Arc,
@@ -101,15 +102,22 @@ pub struct Inner {
     // memory validate against the length of the mapping they hold a
     // guard on, never against this value.
     pub(crate) cached_len: AtomicU64,
-    // Flush policy and accounting (RW only). `written_since_last_flush`
-    // counts bytes written through every write path since the last
-    // successful full flush; `writes_since_last_flush` counts
+    // Flush policy and accounting (RW only). The bytes written since the
+    // last successful full flush are `Inner::pending_bytes`: those
+    // counted in the mapping's lock (`MapLock::written`, for writes under
+    // a write guard) plus those in `written_unlocked` (every other write
+    // path), minus `flushed`. The first two only grow (and wrap), so a
+    // writer that holds the lock counts without an atomic
+    // read-modify-write. `writes_since_last_flush` counts
     // `update_region` calls under `FlushPolicy::EveryWrites` (and stays 0
     // under every other policy, which never reads it). Both only
     // drive the policy's automatic flushes; an explicit `flush()`
     // always flushes.
     pub(crate) flush_policy: FlushPolicy,
-    pub(crate) written_since_last_flush: AtomicU64,
+    pub(crate) written_unlocked: AtomicU64,
+    // The value of the two sums above that the last full flush covers.
+    // Changed only under `sync_lock`.
+    pub(crate) flushed: AtomicU64,
     pub(crate) writes_since_last_flush: AtomicU64,
     // The first durable flush that failed and has not been cleared with
     // `clear_flush_error`. While set, every flush returns it instead of
@@ -168,7 +176,8 @@ impl Inner {
             cached_len: AtomicU64::new(len),
             map,
             flush_policy: FlushPolicy::Never,
-            written_since_last_flush: AtomicU64::new(0),
+            written_unlocked: AtomicU64::new(0),
+            flushed: AtomicU64::new(0),
             writes_since_last_flush: AtomicU64::new(0),
             flush_error: std::sync::Mutex::new(None),
             flush_failed: std::sync::atomic::AtomicBool::new(false),
@@ -383,13 +392,12 @@ fn flush_rw_inner(
     // point (e.g. an atomic view dropped during the flush, or a write
     // that lands while the lock is released below) stays pending for
     // the next flush.
-    let bytes = inner.written_since_last_flush.swap(0, Ordering::AcqRel);
+    let written = inner.written_total();
+    let flushed_before = inner.flushed.swap(written, Ordering::AcqRel);
     let writes = inner.writes_since_last_flush.swap(0, Ordering::AcqRel);
     #[cfg(test)]
     if let Some(e) = race_probe::injected_flush_error(std::ptr::from_ref(inner) as usize) {
-        inner
-            .written_since_last_flush
-            .fetch_add(bytes, Ordering::AcqRel);
+        inner.flushed.store(flushed_before, Ordering::Release);
         inner
             .writes_since_last_flush
             .fetch_add(writes, Ordering::AcqRel);
@@ -416,9 +424,7 @@ fn flush_rw_inner(
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", windows)))]
     let result = guard.flush();
     if let Err(e) = result {
-        inner
-            .written_since_last_flush
-            .fetch_add(bytes, Ordering::AcqRel);
+        inner.flushed.store(flushed_before, Ordering::Release);
         inner
             .writes_since_last_flush
             .fetch_add(writes, Ordering::AcqRel);
@@ -428,6 +434,27 @@ fn flush_rw_inner(
 }
 
 impl Inner {
+    /// Bytes ever counted as written to the mapping; wraps. 0 for
+    /// mappings that are never flushed.
+    #[inline]
+    fn written_total(&self) -> u64 {
+        match &self.map {
+            MapVariant::Rw(lock) => lock
+                .written()
+                .wrapping_add(self.written_unlocked.load(Ordering::Acquire)),
+            MapVariant::Ro(_) | MapVariant::Cow(_) => 0,
+        }
+    }
+
+    /// Bytes counted as written that no successful full flush covers.
+    #[inline]
+    fn pending_bytes(&self) -> u64 {
+        // `flushed` first: the total read after it is at least the total
+        // it was set to, so the difference never goes below 0.
+        let flushed = self.flushed.load(Ordering::Acquire);
+        self.written_total().wrapping_sub(flushed)
+    }
+
     /// The stored failure of an earlier flush, as the error every flush
     /// returns until it is cleared.
     fn stored_flush_error(&self) -> Option<MmapIoError> {
@@ -1074,7 +1101,7 @@ impl MemoryMappedFile {
         Ok(MappedSliceMut {
             guard,
             range: start..end,
-            pending: self.pending_counter(),
+            counted: self.tracks_writes(),
         })
     }
 
@@ -1118,6 +1145,10 @@ impl MemoryMappedFile {
     /// that the whole span `[offset, offset + span)` (with
     /// `span >= data.len()`) fits the current mapping. Used by
     /// `SegmentMut::write`, whose segment must still fit as a whole.
+    // `always`: as a call, this costs a small write about a third more
+    // than the lock does, mostly because `copy_from_slice` then no longer
+    // knows the length and calls `memcpy`. What is rare is out of line.
+    #[inline(always)]
     pub(crate) fn update_region_within(&self, offset: u64, data: &[u8], span: u64) -> Result<()> {
         let lock = self.write_lock("Update region requires ReadWrite or CopyOnWrite mode.")?;
         let len = data.len() as u64;
@@ -1125,10 +1156,13 @@ impl MemoryMappedFile {
             let mut guard = lock.write();
             let (start, _) = slice_range(offset, span.max(len), guard.len() as u64)?;
             guard[start..start + data.len()].copy_from_slice(data);
+            if self.tracks_writes() {
+                guard.add_written(len);
+            }
         }
         // Apply flush policy after releasing the write lock; flushing
         // only needs a read guard.
-        self.apply_flush_policy(len)
+        self.apply_flush_policy()
     }
 
     /// Non-blocking [`as_slice`](Self::as_slice): returns `Ok(None)`
@@ -1238,7 +1272,7 @@ impl MemoryMappedFile {
         Ok(Some(MappedSliceMut {
             guard,
             range: start..end,
-            pending: self.pending_counter(),
+            counted: self.tracks_writes(),
         }))
     }
 
@@ -1297,7 +1331,10 @@ impl MemoryMappedFile {
         let len = data.len() as u64;
         let (start, end) = slice_range(offset, len, guard.len() as u64)?;
         guard[start..end].copy_from_slice(data);
-        if self.count_update(len) {
+        if self.tracks_writes() {
+            guard.add_written(len);
+        }
+        if self.policy_wants_flush() {
             // Flush while holding the lock we already have, downgraded
             // so readers can proceed: `flush_rw` only takes recursive
             // read guards, which this read guard satisfies at once, so
@@ -2217,11 +2254,11 @@ impl MemoryMappedFile {
     /// [`flush_range`](Self::flush_range) that covers the whole
     /// mapping. It is a policy heuristic, not a dirty-page tracker.
     ///
-    /// One atomic load; no I/O is performed.
+    /// Three atomic loads; no I/O is performed.
     #[inline]
     #[must_use]
     pub fn pending_bytes(&self) -> u64 {
-        self.inner.written_since_last_flush.load(Ordering::Acquire)
+        self.inner.pending_bytes()
     }
 
     /// Raw read-only pointer to the start of the mapped region.
@@ -2479,14 +2516,21 @@ impl MemoryMappedFile {
     /// The lock of a writable (`ReadWrite` or writable `CopyOnWrite`)
     /// mapping, or `InvalidMode` for a read-only one: `msg` for
     /// `ReadOnly`, a pointer to the writable opt-in for `CopyOnWrite`.
+    #[inline]
     pub(crate) fn write_lock(&self, msg: &'static str) -> Result<&MapLock<RawMmapMut>> {
-        self.inner.map.locked().ok_or(MmapIoError::InvalidMode(
-            if self.inner.mode == MmapMode::CopyOnWrite {
-                ERR_COW_READ_ONLY
-            } else {
-                msg
-            },
-        ))
+        match self.inner.map.locked() {
+            Some(lock) => Ok(lock),
+            None => Err(self.not_writable(msg)),
+        }
+    }
+
+    #[cold]
+    fn not_writable(&self, msg: &'static str) -> MmapIoError {
+        MmapIoError::InvalidMode(if self.inner.mode == MmapMode::CopyOnWrite {
+            ERR_COW_READ_ONLY
+        } else {
+            msg
+        })
     }
 
     /// Whether writes count toward `pending_bytes` and the flush
@@ -2497,12 +2541,13 @@ impl MemoryMappedFile {
         matches!(self.inner.map, MapVariant::Rw(_))
     }
 
-    /// The pending-bytes counter for write guards, or `None` for
-    /// copy-on-write mappings, whose writes are never flushed.
+    /// The counter for bytes written without a write guard, or `None`
+    /// for copy-on-write mappings, whose writes are never flushed. Under
+    /// a write guard, [`WriteGuard::add_written`] is the cheaper one.
     #[inline]
     pub(crate) fn pending_counter(&self) -> Option<&AtomicU64> {
         if self.tracks_writes() {
-            Some(&self.inner.written_since_last_flush)
+            Some(&self.inner.written_unlocked)
         } else {
             None
         }
@@ -2815,30 +2860,36 @@ impl MemoryMappedFile {
         }
     }
 
-    /// Count one `update_region` of `written` bytes and run the flush
-    /// policy. Called after the write lock has been released. A no-op
-    /// on copy-on-write mappings.
-    fn apply_flush_policy(&self, written: u64) -> Result<()> {
-        if self.count_update(written) {
+    /// Run the flush policy after an `update_region`, whose bytes are
+    /// counted already. Called after the write lock has been released. A
+    /// no-op on copy-on-write mappings.
+    #[inline]
+    fn apply_flush_policy(&self) -> Result<()> {
+        if self.policy_wants_flush() {
             self.flush()
         } else {
             Ok(())
         }
     }
 
-    /// Count one `update_region` of `written` bytes and report whether
-    /// the flush policy asks for a flush now. Always `false` on
-    /// copy-on-write mappings, which have nothing to flush.
-    fn count_update(&self, written: u64) -> bool {
+    /// Whether the flush policy asks for a flush now, after one
+    /// `update_region` (which this counts, for `EveryWrites`). Always
+    /// `false` on copy-on-write mappings, which have nothing to flush.
+    #[inline]
+    fn policy_wants_flush(&self) -> bool {
+        // The policies that never flush here are checked inline, the
+        // others out of line: that keeps `update_region` small enough to
+        // inline into its callers.
+        !matches!(
+            self.inner.flush_policy,
+            FlushPolicy::Never | FlushPolicy::EveryMillis(_)
+        ) && self.counting_policy_wants_flush()
+    }
+
+    fn counting_policy_wants_flush(&self) -> bool {
         if !self.tracks_writes() {
             return false;
         }
-        // `pending_bytes()` reports this counter under every policy.
-        let pending = self
-            .inner
-            .written_since_last_flush
-            .fetch_add(written, Ordering::AcqRel)
-            .saturating_add(written);
         match self.inner.flush_policy {
             // EveryMillis flushes from its background thread, which
             // checks `pending_bytes()`.
@@ -2847,9 +2898,9 @@ impl MemoryMappedFile {
             #[allow(deprecated)]
             FlushPolicy::Manual => false,
             FlushPolicy::Always => true,
-            FlushPolicy::EveryBytes(n) => n > 0 && pending >= n as u64,
+            FlushPolicy::EveryBytes(n) => n > 0 && self.pending_bytes() >= n as u64,
             // Only this policy reads the write count, so only it pays
-            // for the second atomic update on every write.
+            // for an atomic update on every write.
             FlushPolicy::EveryWrites(w) => {
                 let writes = self
                     .inner
@@ -3669,7 +3720,7 @@ fn time_based_flusher(inner: &Arc<Inner>, ms: u64) -> Option<crate::flush::TimeB
         let Some(inner) = inner_weak.upgrade() else {
             return false;
         };
-        if inner.written_since_last_flush.load(Ordering::Acquire) == 0 {
+        if inner.pending_bytes() == 0 {
             return false;
         }
         // Flush through the shared state, not through a temporary
@@ -3715,9 +3766,9 @@ fn sub_slice_ptr(guard: &RawMmapMut, range: std::ops::Range<usize>) -> *const [u
 pub struct MappedSliceMut<'a> {
     guard: WriteGuard<'a, RawMmapMut>,
     range: std::ops::Range<usize>,
-    /// Pending-bytes counter of the owning `MemoryMappedFile`; `None`
-    /// for `AnonymousMmap`, which has nothing to flush.
-    pending: Option<&'a AtomicU64>,
+    /// Whether the bytes count as pending: not for copy-on-write
+    /// mappings and `AnonymousMmap`, which have nothing to flush.
+    counted: bool,
 }
 
 impl<'a> MappedSliceMut<'a> {
@@ -3731,7 +3782,7 @@ impl<'a> MappedSliceMut<'a> {
         Self {
             guard,
             range,
-            pending: None,
+            counted: false,
         }
     }
 
@@ -3766,8 +3817,9 @@ impl Drop for MappedSliceMut<'_> {
     fn drop(&mut self) {
         // Runs before the write guard is released, so a flush cannot
         // observe the lock free while this write is still uncounted.
-        if let Some(pending) = self.pending {
-            pending.fetch_add(self.len() as u64, Ordering::AcqRel);
+        if self.counted {
+            let bytes = self.len() as u64;
+            self.guard.add_written(bytes);
         }
     }
 }
@@ -3803,35 +3855,58 @@ impl std::ops::DerefMut for MappedSliceMut<'_> {
 /// can use it as a byte slice directly: indexing, iteration,
 /// `slice.len()`, `&slice[..]`, etc. all work.
 pub struct MappedSlice<'a> {
-    inner: MappedSliceInner<'a>,
+    view: HeldBytes<'a>,
 }
 
-enum MappedSliceInner<'a> {
-    /// RO: the mapping is immutable; we lend a direct slice.
-    Owned(&'a [u8]),
+/// The contents of a [`MappedSlice`]. A type of its own so that its `Drop`
+/// is not part of the public API.
+struct HeldBytes<'a> {
+    /// The bytes, computed once at construction. Kept outside `_hold` so
+    /// that reading them is a plain load, whatever keeps them valid.
+    bytes: *const [u8],
+    _hold: Hold<'a>,
+}
+
+/// What keeps the bytes of a [`HeldBytes`] readable while it lives.
+enum Hold<'a> {
+    /// RO: the mapping is immutable and outlives `'a`.
+    Borrowed(PhantomData<&'a [u8]>),
     /// RW / writable COW: the read guard keeps the mapping alive (and prevents
     /// `resize()` and writes from running) for the slice's lifetime,
     /// and the registration keeps atomic views off these bytes.
-    /// `bytes` is computed once at construction so `Deref` does no
-    /// range arithmetic or bounds checks.
     Guarded {
         _reg: PlainReg<'a>,
         _guard: ReadGuard<'a, RawMmapMut>,
-        bytes: *const [u8],
     },
     /// Owned copy of the bytes, used for iterator items that overlap a
     /// live atomic view: those bytes cannot be lent as `&[u8]`, so they
     /// are copied with atomic loads instead. Only exists when atomic
     /// views and iterators both do, so other builds pay nothing for it.
+    /// `HeldBytes::bytes` points to the copy and owns it: `Drop` frees it.
     #[cfg(all(feature = "atomic", feature = "iterator"))]
-    Snapshot(Box<[u8]>),
+    Snapshot,
+}
+
+#[cfg(all(feature = "atomic", feature = "iterator"))]
+impl Drop for HeldBytes<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if matches!(self._hold, Hold::Snapshot) {
+            // SAFETY: only `MappedSlice::snapshot` sets `Hold::Snapshot`,
+            // with `bytes` from `Box::into_raw`. Nothing changes either
+            // field, so the copy is freed once, here, and every borrow
+            // of it ended before `self` could be dropped.
+            drop(unsafe { Box::from_raw(self.bytes.cast_mut()) });
+        }
+    }
 }
 
 // SAFETY: `MappedSlice` only ever hands out `&[u8]` to bytes that no
 // one can mutate while it lives: RO mappings are immutable; for RW and
 // writable COW the held read guard excludes every writer and the
-// plain-view registration excludes atomic views of the same bytes. `Owned` holds
-// a `&[u8]` and `Snapshot` a `Box<[u8]>`, both `Send + Sync`.
+// plain-view registration excludes atomic views of the same bytes. `Borrowed`
+// stands for a `&[u8]` and `Snapshot` owns its heap copy like a
+// `Box<[u8]>`, both `Send + Sync`.
 // `Guarded` holds a `MapLock` read guard, which is `Send` and `Sync`
 // because `RawMmapMut` is `Send + Sync` (checked at compile time by
 // `_ASSERT_GUARDS_SEND_SYNC` below), plus a `PlainReg` (a shared reference to the
@@ -3861,7 +3936,10 @@ impl<'a> MappedSlice<'a> {
     #[inline]
     pub(crate) fn owned(slice: &'a [u8]) -> Self {
         Self {
-            inner: MappedSliceInner::Owned(slice),
+            view: HeldBytes {
+                bytes: slice,
+                _hold: Hold::Borrowed(PhantomData),
+            },
         }
     }
 
@@ -3880,19 +3958,24 @@ impl<'a> MappedSlice<'a> {
     ) -> Self {
         let bytes = sub_slice_ptr(&guard, range);
         Self {
-            inner: MappedSliceInner::Guarded {
-                _reg: reg,
-                _guard: guard,
+            view: HeldBytes {
                 bytes,
+                _hold: Hold::Guarded {
+                    _reg: reg,
+                    _guard: guard,
+                },
             },
         }
     }
 
-    /// Construct an owned copy (see `MappedSliceInner::Snapshot`).
+    /// Construct an owned copy (see `Hold::Snapshot`).
     #[cfg(all(feature = "atomic", feature = "iterator"))]
     pub(crate) fn snapshot(bytes: Box<[u8]>) -> Self {
         Self {
-            inner: MappedSliceInner::Snapshot(bytes),
+            view: HeldBytes {
+                bytes: Box::into_raw(bytes),
+                _hold: Hold::Snapshot,
+            },
         }
     }
 
@@ -3900,24 +3983,23 @@ impl<'a> MappedSlice<'a> {
     #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        match &self.inner {
-            MappedSliceInner::Owned(s) => s,
-            // SAFETY: `bytes` was derived from `&_guard[range]` at
-            // construction. While `_guard` (a read guard on the
-            // mapping's lock) is alive the mapping cannot be unmapped
-            // or remapped, and no `&mut` into it can exist, because
-            // `resize` and every `&mut`-producing path need the write
-            // lock. `_guard` lives exactly as long as `self`, and the
-            // returned borrow is tied to `&self`, so it cannot outlive
-            // the guard. Atomic views also hold read guards, but the
-            // `PlainReg` stored next to the guard makes the registry
-            // refuse any atomic view overlapping these bytes for as long
-            // as the slice lives (and the slice was only created because
-            // no such view existed), so nothing stores to them.
-            MappedSliceInner::Guarded { bytes, .. } => unsafe { &**bytes },
-            #[cfg(all(feature = "atomic", feature = "iterator"))]
-            MappedSliceInner::Snapshot(b) => b,
-        }
+        // SAFETY: `bytes` is valid for reads, and nothing writes the
+        // bytes, for as long as `_hold` lives, which is exactly as long
+        // as `self`; the returned borrow is tied to `&self`. Per case:
+        //
+        // - `Borrowed`: made from a `&'a [u8]` (`owned`).
+        // - `Guarded`: derived from the mapping in `_guard`, in bounds,
+        //   at construction. While that read guard is alive the mapping
+        //   cannot be unmapped or remapped, and no `&mut` into it can
+        //   exist, because `resize` and every `&mut`-producing path need
+        //   the write lock. Atomic views also hold read guards, but the
+        //   `PlainReg` stored next to the guard makes the registry
+        //   refuse any atomic view overlapping these bytes for as long
+        //   as the slice lives (and the slice was only created because
+        //   no such view existed), so nothing stores to them.
+        // - `Snapshot`: a heap copy that `self` owns and frees on drop;
+        //   nothing hands out a `&mut` to it.
+        unsafe { &*self.view.bytes }
     }
 
     /// Length of the slice in bytes.
@@ -4327,6 +4409,25 @@ pub(crate) mod race_probe {
 /// Creating calls that race with another mapping of the path. The hook
 /// runs between creating the file and claiming it, the window in which
 /// another thread can open, claim and use the new file.
+#[cfg(all(test, feature = "atomic", feature = "iterator"))]
+mod snapshot_tests {
+    use super::MappedSlice;
+
+    /// A copied view owns its bytes: they stay readable wherever the view
+    /// is moved, and are freed once. Runs under Miri, which checks both.
+    #[test]
+    fn a_snapshot_survives_moves_and_is_freed() {
+        let view = MappedSlice::snapshot(vec![1, 2, 3].into_boxed_slice());
+        let first = view.as_slice().as_ptr();
+        let moved = vec![view, MappedSlice::snapshot(Box::default())];
+        assert_eq!(&*moved[0], [1, 2, 3]);
+        assert_eq!(moved[0].as_slice().as_ptr(), first);
+        assert!(moved[1].is_empty());
+        let view = std::thread::spawn(move || moved).join().unwrap().remove(0);
+        assert_eq!(&*view, [1, 2, 3]);
+    }
+}
+
 #[cfg(test)]
 mod create_race_tests {
     use std::cell::RefCell;
