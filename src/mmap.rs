@@ -3825,23 +3825,22 @@ enum Hold<'a> {
     /// live atomic view: those bytes cannot be lent as `&[u8]`, so they
     /// are copied with atomic loads instead. Only exists when atomic
     /// views and iterators both do, so other builds pay nothing for it.
+    /// `MappedSlice::bytes` points to the copy and owns it: `Drop` frees it.
     #[cfg(all(feature = "atomic", feature = "iterator"))]
-    Snapshot { _buf: SnapshotBuf },
+    Snapshot,
 }
 
-/// The heap copy behind [`Hold::Snapshot`], freed on drop. A raw pointer
-/// and not a `Box`: moving a `Box` asserts that nothing else points to
-/// its contents, and `MappedSlice::bytes` does.
 #[cfg(all(feature = "atomic", feature = "iterator"))]
-struct SnapshotBuf(*mut [u8]);
-
-#[cfg(all(feature = "atomic", feature = "iterator"))]
-impl Drop for SnapshotBuf {
+impl Drop for MappedSlice<'_> {
+    #[inline]
     fn drop(&mut self) {
-        // SAFETY: the pointer came from `Box::into_raw` in
-        // `MappedSlice::snapshot`, the only place that builds a
-        // `SnapshotBuf`, and is freed only here.
-        drop(unsafe { Box::from_raw(self.0) });
+        if matches!(self._hold, Hold::Snapshot) {
+            // SAFETY: only `MappedSlice::snapshot` sets `Hold::Snapshot`,
+            // with `bytes` from `Box::into_raw`. Nothing changes either
+            // field, so the copy is freed once, here, and every borrow
+            // of it ended before `self` could be dropped.
+            drop(unsafe { Box::from_raw(self.bytes.cast_mut()) });
+        }
     }
 }
 
@@ -3911,12 +3910,9 @@ impl<'a> MappedSlice<'a> {
     /// Construct an owned copy (see `Hold::Snapshot`).
     #[cfg(all(feature = "atomic", feature = "iterator"))]
     pub(crate) fn snapshot(bytes: Box<[u8]>) -> Self {
-        let bytes = Box::into_raw(bytes);
         Self {
-            bytes,
-            _hold: Hold::Snapshot {
-                _buf: SnapshotBuf(bytes),
-            },
+            bytes: Box::into_raw(bytes),
+            _hold: Hold::Snapshot,
         }
     }
 
@@ -3938,7 +3934,7 @@ impl<'a> MappedSlice<'a> {
         //   refuse any atomic view overlapping these bytes for as long
         //   as the slice lives (and the slice was only created because
         //   no such view existed), so nothing stores to them.
-        // - `Snapshot`: the heap copy that `SnapshotBuf` frees on drop;
+        // - `Snapshot`: a heap copy that `self` owns and frees on drop;
         //   nothing hands out a `&mut` to it.
         unsafe { &*self.bytes }
     }
