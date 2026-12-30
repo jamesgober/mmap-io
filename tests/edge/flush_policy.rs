@@ -58,6 +58,70 @@ fn every_write_path_adds_to_pending_bytes() {
     assert_eq!(m.pending_bytes(), 0);
 }
 
+/// Writers count their bytes in different places (under the write lock,
+/// under a read guard, in a flush). None may lose another one's count.
+#[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+#[test]
+fn concurrent_writers_lose_no_pending_bytes() {
+    const ROUNDS: u64 = 20_000;
+    let (_p, m) = with_policy(FlushPolicy::Never, 4096);
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|s| {
+        for t in 0..2 {
+            let (m, start) = (&m, &start);
+            s.spawn(move || {
+                start.wait();
+                for _ in 0..ROUNDS {
+                    m.update_region(t * 8, &[1; 3]).unwrap();
+                }
+            });
+        }
+        s.spawn(|| {
+            start.wait();
+            for _ in 0..ROUNDS {
+                drop(m.as_slice_mut(100, 5).unwrap());
+            }
+        });
+        s.spawn(|| {
+            start.wait();
+            for _ in 0..ROUNDS {
+                // Counts the whole mapping, under a read guard only.
+                // SAFETY: the pointer is not dereferenced.
+                let _ = unsafe { m.as_mut_ptr() }.unwrap();
+            }
+        });
+    });
+    assert_eq!(m.pending_bytes(), ROUNDS * (3 + 3 + 5 + 4096));
+    m.flush().unwrap();
+    assert_eq!(m.pending_bytes(), 0);
+}
+
+/// A flush that runs while others write covers a part of their bytes:
+/// afterwards the count is at most what was written, and one more flush
+/// brings it to exactly 0.
+#[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
+#[test]
+fn pending_bytes_stay_in_range_while_flushing() {
+    const ROUNDS: u64 = 20_000;
+    let (_p, m) = with_policy(FlushPolicy::Never, 4096);
+    std::thread::scope(|s| {
+        let writer = s.spawn(|| {
+            for _ in 0..ROUNDS {
+                m.update_region(0, &[1; 8]).unwrap();
+            }
+        });
+        while !writer.is_finished() {
+            m.flush().unwrap();
+            let pending = m.pending_bytes();
+            assert!(pending <= ROUNDS * 8, "pending went below zero: {pending}");
+        }
+    });
+    m.flush().unwrap();
+    assert_eq!(m.pending_bytes(), 0);
+    m.update_region(0, &[1; 8]).unwrap();
+    assert_eq!(m.pending_bytes(), 8);
+}
+
 #[cfg(feature = "iterator")]
 #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
 #[test]

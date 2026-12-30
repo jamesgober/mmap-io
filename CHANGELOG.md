@@ -9,12 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Small writes take about half the time.** An 8-byte `update_region` took 15.2 / 18.5 ns and takes 8.3 / 9.8 ns, level with a `memmap2` 0.9.12 `MmapMut` behind a `std` `Mutex` (8.3 / 10.2 ns) (Windows 11 / Linux in WSL2, AMD Ryzen 9 9950X3D, rustc 1.95.0, release build, medians of 11 to 15 alternating rounds on a machine with other load). The count behind `pending_bytes()` was a third locked instruction per write; it now sits next to the lock word and is updated under the lock. The common path also inlines into the caller. Threads writing to their own regions gain too: 4 KiB writes on 16 threads 202 / 112 -> 147 / 73 ns per write, 8-byte writes on 32 threads 124 / 107 -> 106 / 60 ns. A `Mutex` around `memmap2` is still faster in that last case (74 / 53 ns). No API change.
 - **Views and copying reads are faster with the `atomic` feature.** A view or copy of a writable mapping took two locked instructions, one for its read guard and one to publish its byte range for the check against atomic views. The range now goes into the guard's own slot. Measured on Windows 11 (AMD Ryzen 9 9950X3D, rustc 1.95.0, release build, ranges of four alternating runs on a machine with other load, before -> after): `as_slice` 64 B 22.6 to 23.7 -> 15.8 to 16.7 ns, `read_into` 8 B 16.2 to 17.3 -> 9.9 to 12.0 ns; on 16 threads 497 to 526 -> 665 to 780 M views/s and 564 to 700 -> 929 to 1028 M reads/s. The cost: creating and dropping an atomic view now also scans the lock's 64 slots and takes 129 to 184 ns instead of 116 to 137, so keep an atomic view instead of making one per operation. No change without the feature. No API change.
 - **`as_slice` on read-only mappings costs what `memmap2` costs.** With the default features, reading 8 bytes through a new view took 0.71 / 1.35 ns and takes 0.29 / 0.59 ns; `&map[a..b]` on `memmap2` 0.9.12 takes 0.30 / 0.65 ns in the same run (Windows 11 / Linux in WSL2, AMD Ryzen 9 9950X3D, rustc 1.95.0, release build, medians of 11 to 15 alternating rounds on a machine with other load). The view kept its bytes inside an enum, so every access checked which kind of view it was. Views of writable mappings and iterators cost the same as before, and so does `as_slice` with the `atomic` feature (1.2 ns on Windows; `as_slice_bytes` takes 0.27 ns there). No API change.
 
 ### Documentation
 
 - `docs/SAFETY.md` (category 9) describes how views are registered since 1.4.0; it still described the mutexes that release replaced.
+- `docs/API.md` compares the raw layer with `memmap2` 0.9.12. The old table was measured against an earlier release and showed a lead that is mostly gone on Linux.
 
 ## [1.4.1] - 2026-12-29
 
