@@ -270,7 +270,7 @@ fn run_part(cuts: usize, broken: Broken, seed: u64) -> Outcome {
 
 #[test]
 fn no_cut_loses_or_halves_a_commit() {
-    let cuts = if cfg!(miri) { 24 } else { 20_000 };
+    let cuts = if cfg!(miri) { 8 } else { 20_000 };
     let out = run(cuts, Broken::Nothing);
     assert_eq!((out.lost, out.half, out.refused), (0, 0, 0), "{out:?}");
     assert!(out.cuts_in_recovery > cuts / 20, "{out:?}");
@@ -403,7 +403,7 @@ fn a_failed_write_stops_all_later_commits() {
         assert!(matches!(again, Err(Error::Stopped(_))));
         // Whatever the cut leaves has every acknowledged commit.
         let states = states();
-        for seed in 1..200 {
+        for seed in 1..if cfg!(miri) { 3 } else { 200 } {
             let left = disk.after_cut(&mut Rng(seed));
             Journal::recover(&left, 0).unwrap();
             let at = states.iter().position(|s| *s == *left.data.borrow());

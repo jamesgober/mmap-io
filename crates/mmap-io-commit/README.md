@@ -68,6 +68,15 @@ each time with a second cut possible during recovery, and compare what is left
 with every state the commits went through. The same simulation must fail when
 the sync of the journal or of the data file is taken away, and it does.
 
+On Linux, [`outage`](https://crates.io/crates/outage) does the same with real
+ext4 and XFS file systems on every push. It records what reaches the disk,
+rebuilds the disk as a power cut could have left it, mounts it and opens the
+file, and cuts the power again during that. The same changes made with
+`mmap-io` and a flush, without this crate, come out half applied there.
+
+Windows and macOS have the simulation and the API tests, but no test on a
+real file system that loses power. No drive was unplugged in any test.
+
 ## License
 
 MIT or Apache-2.0, at your option.
