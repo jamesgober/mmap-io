@@ -432,3 +432,23 @@ fn a_commit_larger_than_the_journal_makes_it_grow() {
     Journal::recover(&left, 0).unwrap();
     assert!(left.data.borrow()[..60_000].iter().all(|&b| b == 9));
 }
+
+/// A journal cut short by somebody else has lost commits: say so.
+#[test]
+fn a_journal_that_was_cut_short_is_an_error() {
+    let (_, bytes) = journal_of(3);
+    for len in [
+        BLOCK as usize + 100,
+        RECORDS as usize,
+        (RECORDS + BLOCK) as usize,
+        bytes.len() - 1,
+    ] {
+        let disk = Sim::new(vec![0; DATA], bytes[..len].to_vec(), Broken::Nothing);
+        let result = Journal::recover(&disk, JOURNAL);
+        assert!(
+            matches!(result, Err(Error::JournalDamaged(_))),
+            "length {len}"
+        );
+        assert!(*disk.data.borrow() == vec![0; DATA]);
+    }
+}

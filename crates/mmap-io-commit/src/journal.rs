@@ -31,7 +31,7 @@ pub(crate) const WRITE_HEADER: usize = 16;
 
 const HEADER_MAGIC: [u8; 8] = *b"MMIOCJ01";
 const RECORD_MAGIC: [u8; 8] = *b"MMIOCR01";
-const HEADER_LEN: usize = 28;
+const HEADER_LEN: usize = 36;
 
 /// The two files, as the journal needs them. The simulator in `sim.rs`
 /// implements it too.
@@ -93,6 +93,9 @@ fn new_salt() -> u64 {
 struct Header {
     epoch: u64,
     salt: u64,
+    /// Length of the journal file when the header was written. It only ever
+    /// grows, so a shorter file has lost something.
+    capacity: u64,
 }
 
 impl Header {
@@ -105,8 +108,9 @@ impl Header {
         b[..8].copy_from_slice(&HEADER_MAGIC);
         b[8..16].copy_from_slice(&self.epoch.to_le_bytes());
         b[16..24].copy_from_slice(&self.salt.to_le_bytes());
-        let crc = crc32c(&[&b[..24]]);
-        b[24..HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
+        b[24..32].copy_from_slice(&self.capacity.to_le_bytes());
+        let crc = crc32c(&[&b[..32]]);
+        b[32..HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
         b
     }
 
@@ -116,9 +120,10 @@ impl Header {
         let me = Self {
             epoch: u64_at(b, 8)?,
             salt: u64_at(b, 16)?,
+            capacity: u64_at(b, 24)?,
         };
         let ok =
-            b[..8] == HEADER_MAGIC && u32_at(b, 24)? == crc32c(&[&b[..24]]) && me.epoch % 2 == slot;
+            b[..8] == HEADER_MAGIC && u32_at(b, 32)? == crc32c(&[&b[..32]]) && me.epoch % 2 == slot;
         ok.then_some(me)
     }
 }
@@ -187,6 +192,7 @@ impl Journal {
         let header = Header {
             epoch: 1,
             salt: new_salt(),
+            capacity,
         };
         s.journal_write(header.slot(), &header.encode())?;
         s.journal_sync()?;
@@ -221,6 +227,13 @@ impl Journal {
             }
             return Err(Error::JournalDamaged("no valid header".into()));
         };
+        if (bytes.len() as u64) < header.capacity {
+            return Err(Error::JournalDamaged(format!(
+                "it was cut from {} to {} bytes",
+                header.capacity,
+                bytes.len()
+            )));
+        }
         let capacity = bytes.len() as u64 / BLOCK * BLOCK;
 
         // Read everything before changing anything, so that an error leaves
@@ -346,6 +359,7 @@ impl Journal {
         let header = Header {
             epoch: self.header.epoch + 1,
             salt: new_salt(),
+            capacity: self.capacity,
         };
         s.journal_write(header.slot(), &header.encode())?;
         s.journal_sync()?;

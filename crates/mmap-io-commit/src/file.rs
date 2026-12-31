@@ -103,12 +103,13 @@ impl Options {
         }
         let files = Files { map, data, journal };
         let state = if new {
-            let state = Journal::create(&files, self.journal_capacity)?;
-            os::sync_parent(&path)?;
-            state
+            Journal::create(&files, self.journal_capacity)?
         } else {
             Journal::recover(&files, self.journal_capacity)?
         };
+        // Also for a journal that was there: the process that made it may
+        // have been killed before this step.
+        os::sync_parent(&path)?;
         Ok(CommitFile {
             id: held::new_id(),
             files,

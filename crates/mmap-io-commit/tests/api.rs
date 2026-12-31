@@ -289,3 +289,34 @@ fn a_symbolic_link_uses_the_journal_of_the_real_file() {
     assert!(matches!(open(&path), Err(Error::InUse)));
     assert_eq!(file.journal_path(), journal(&path.canonicalize().unwrap()));
 }
+
+/// A commit in another thread waits for the first view. Taking a second one
+/// meanwhile must not wait for that commit, or both wait forever.
+#[test]
+fn a_second_view_does_not_wait_for_a_waiting_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = std::sync::Arc::new(create(dir.path().join("a"), 4096).unwrap());
+    let first = file.read(0, 8).unwrap();
+    let writer = {
+        let file = file.clone();
+        std::thread::spawn(move || file.commit(|tx| tx.write_at(0, b"x")))
+    };
+    // Long enough for the commit to reach the point where it waits.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watchdog = std::thread::spawn(move || {
+        if rx.recv_timeout(std::time::Duration::from_secs(20)).is_err() {
+            eprintln!("deadlock: a second view waits for the commit");
+            std::process::exit(101);
+        }
+    });
+    let second = file.read(0, 8).unwrap();
+    let mut copy = [0; 8];
+    file.read_into(0, &mut copy).unwrap();
+    assert_eq!((&second[..], &first[..]), (&[0; 8][..], &copy[..]));
+    drop((first, second));
+    writer.join().unwrap().unwrap();
+    tx.send(()).unwrap();
+    watchdog.join().unwrap();
+    assert_eq!(&file.read(0, 1).unwrap()[..], b"x");
+}
