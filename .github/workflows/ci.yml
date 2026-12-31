@@ -128,6 +128,7 @@ jobs:
           for f in advise iterator cow locking atomic watch async bytes hugepages; do
             row "$f" --no-default-features --features "$f"
           done
+          row mmap-io-commit -p mmap-io-commit
           if [ -n "$failed" ]; then
             echo "::error::failed rows:$failed"
             exit 1
@@ -142,6 +143,7 @@ jobs:
         run: |
           cargo +1.75 build --lib --locked
           cargo +1.75 build --lib --all-features --locked
+          cargo +1.75 build -p mmap-io-commit --lib --locked
 
   # Benches must keep compiling; running them is bench-regression.yml's
   # job (on one machine, against a same-runner baseline).
@@ -184,4 +186,4 @@ jobs:
       - name: Rustdoc (warnings are errors)
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps --all-features
+        run: cargo doc --workspace --no-deps --all-features

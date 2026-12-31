@@ -1,0 +1,15 @@
+# Real power cuts: not published, and not a workspace member, because
+# `outage` needs a newer Rust than the crates it tests.
+[package]
+name = "power-cut"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[workspace]
+
+[dev-dependencies]
+mmap-io = { path = "../../..", default-features = false }
+mmap-io-commit = { path = ".." }
+outage = "0.9.4"

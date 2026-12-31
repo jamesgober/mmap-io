@@ -1,0 +1,150 @@
+name: mmap-io-commit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: commit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # macOS runs in ci.yml, in the one job that uses a Mac.
+  test:
+    name: commit test (${{ matrix.os }}, ${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: windows-latest
+            target: i686-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust (stable, ${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Test
+        run: cargo test -p mmap-io-commit --target ${{ matrix.target }}
+
+      - name: Install Rust 1.75
+        uses: dtolnay/rust-toolchain@1.75.0
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build the library on 1.75
+        run: cargo +1.75.0 build -p mmap-io-commit --lib --locked --target ${{ matrix.target }}
+
+  # The journal and its simulator are plain memory, so Miri can run them.
+  miri:
+    name: commit Miri
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust (nightly + miri)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+
+      # Isolation off: the journal reads the clock.
+      - name: Miri
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+        run: |
+          cargo miri setup
+          cargo miri test -p mmap-io-commit --lib --no-run
+          # Side by side: Miri runs one thread at a time. The last part takes
+          # every test the others do not name.
+          pids=""
+          for part in no_cut_loses a_failed_write a_damaged_last; do
+            cargo miri test -p mmap-io-commit --lib -- "$part" & pids="$pids $!"
+          done
+          cargo miri test -p mmap-io-commit --lib -- \
+            --skip no_cut_loses --skip a_failed_write --skip a_damaged_last & pids="$pids $!"
+          for pid in $pids; do wait "$pid"; done
+
+  # Real file systems, cut below the file system at every write that
+  # reached the disk (crates/mmap-io-commit/power-cut).
+  power-cut:
+    name: Power cuts (${{ matrix.fs }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [ext4, xfs]
+    defaults:
+      run:
+        working-directory: crates/mmap-io-commit/power-cut
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format and clippy
+        run: |
+          cargo fmt -- --check
+          cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Build
+        run: cargo test --no-run --locked
+
+      # Without the modules there is nothing to test, and the job must say
+      # so instead of passing.
+      - name: Kernel modules
+        run: |
+          set -eu
+          uname -r
+          sudo apt-get update -qq
+          if [ "${{ matrix.fs }}" = xfs ]; then
+            sudo apt-get install -y -qq xfsprogs
+          fi
+          sudo modprobe dm-log-writes || {
+            sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)"
+            sudo modprobe dm-log-writes
+          }
+          sudo modprobe dm-flakey
+          sudo dmsetup targets | grep '^log-writes'
+          sudo dmsetup targets | grep '^flakey'
+
+      - name: Cut the power
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /mnt/outage
+          OUTAGE_KERNEL_WORK="$RUNNER_TEMP/outage" \
+          OUTAGE_KERNEL_MNT=/mnt/outage \
+          OUTAGE_KERNEL_FS="${{ matrix.fs }}" \
+            cargo test --locked -- --ignored --test-threads=1 --nocapture \
+            2>&1 | tee "$RUNNER_TEMP/power-cut.log"
+          # A filter or a rename must not turn this into a run of nothing.
+          grep -q "test result: ok. 6 passed; 0 failed" "$RUNNER_TEMP/power-cut.log"
+          grep -E '^(mapped|commits|device)' "$RUNNER_TEMP/power-cut.log" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the evidence of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: power-cut-${{ matrix.fs }}
+          path: ${{ runner.temp }}/power-cut.log
+          if-no-files-found: ignore

@@ -506,6 +506,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mmap-io-commit"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "mmap-io",
+ "tempfile",
+]
+
+[[package]]
 name = "notify"
 version = "6.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
