@@ -185,7 +185,7 @@ By default, the following features are enabled:
 > Add the following to your Cargo.toml file:
 ```toml
 [dependencies]
-mmap-io = { version = "1.4" }
+mmap-io = { version = "1.5" }
 ```
 
 > Or install using Cargo:
@@ -201,7 +201,7 @@ Enable additional features by using the pre-defined [features flags](#features) 
 > ##### Manual Install with Features:
 ```toml
 [dependencies]
-mmap-io = { version = "1.4", features = ["cow", "locking"] }
+mmap-io = { version = "1.5", features = ["cow", "locking"] }
 ```
 > ##### Cargo Install with Features:
 ```bash
@@ -216,7 +216,7 @@ If you're building for minimal environments or want total control over feature f
 > ##### Manual Install without Default Features:
 ```toml
 [dependencies]
-mmap-io = { version = "1.4", default-features = false, features = ["locking"] }
+mmap-io = { version = "1.5", default-features = false, features = ["locking"] }
 ```
 
 > ##### Cargo Install without Default Features:
@@ -2800,6 +2800,7 @@ for handle in handles {
 <br><br>
 
 ## Version History
+- **1.5.0**: `read_from_file` copies bytes through the file instead of the mapping, so a bad sector or a file cut short by another program is an `Io` error instead of `SIGBUS` or `EXCEPTION_IN_PAGE_ERROR`. No other API changes.
 - **1.4.2**: `as_slice` on read-only mappings (default features) and small `update_region` writes cost what `memmap2` costs (alone and behind a `Mutex`); views of writable mappings are faster with the `atomic` feature. No API changes.
 - **1.4.1**: Dropping an `EveryMillis` mapping no longer hangs on a leaked view (Windows, macOS); `Sequential` and `Random` hints work on explicit huge pages (Linux). No API changes.
 - **1.4.0**: Fixes from a second full audit: an open that races with a resize no longer maps past the end of the file (1.3.0), a lost create race no longer deletes the file, `flush()` reports a full volume on macOS, and more; concurrent reads of one read-write mapping scale with threads. No API changes.

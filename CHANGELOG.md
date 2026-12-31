@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-31
+
+Minor release: one new method. Nothing else changed in the library.
+
 ### Added
 
 - **`MemoryMappedFile::read_from_file(offset, buf)`: a disk error is an error.** It copies the same bytes as `read_into`, unflushed writes included, but the system reads them from the file instead of the mapping. A bad sector, a lost network share or a file another program cut short comes back as `MmapIoError::Io`; touching the mapping there kills the process with `SIGBUS` or `EXCEPTION_IN_PAGE_ERROR`. It costs one system call per read. Tested on a device with one unreadable block, where a mapped read of the same block does kill the process.
