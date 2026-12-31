@@ -368,6 +368,7 @@ pub fn mmap_io::mmap::MemoryMappedFile::pages(&self) -> mmap_io::iterator::PageI
 pub fn mmap_io::mmap::MemoryMappedFile::pages_owned(&self) -> mmap_io::iterator::PageIteratorOwned<'_>
 impl mmap_io::mmap::MemoryMappedFile
 pub fn mmap_io::mmap::MemoryMappedFile::current_len(&self) -> mmap_io::errors::Result<u64>
+pub fn mmap_io::mmap::MemoryMappedFile::read_from_file(&self, offset: u64, buf: &mut [u8]) -> mmap_io::errors::Result<()>
 pub fn mmap_io::mmap::MemoryMappedFile::read_into(&self, offset: u64, buf: &mut [u8]) -> mmap_io::errors::Result<()>
 impl mmap_io::mmap::MemoryMappedFile
 pub fn mmap_io::mmap::MemoryMappedFile::is_cow_writable(&self) -> bool
@@ -904,6 +905,7 @@ pub fn mmap_io::mmap::MemoryMappedFile::pages(&self) -> mmap_io::iterator::PageI
 pub fn mmap_io::mmap::MemoryMappedFile::pages_owned(&self) -> mmap_io::iterator::PageIteratorOwned<'_>
 impl mmap_io::mmap::MemoryMappedFile
 pub fn mmap_io::mmap::MemoryMappedFile::current_len(&self) -> mmap_io::errors::Result<u64>
+pub fn mmap_io::mmap::MemoryMappedFile::read_from_file(&self, offset: u64, buf: &mut [u8]) -> mmap_io::errors::Result<()>
 pub fn mmap_io::mmap::MemoryMappedFile::read_into(&self, offset: u64, buf: &mut [u8]) -> mmap_io::errors::Result<()>
 impl mmap_io::mmap::MemoryMappedFile
 pub fn mmap_io::mmap::MemoryMappedFile::is_cow_writable(&self) -> bool
