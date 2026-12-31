@@ -153,6 +153,30 @@ jobs:
       - name: Test (all features)
         run: cargo test --target ${{ matrix.target }} --all-features
 
+  # One unreadable block on a device-mapper device: `read_from_file` must
+  # return the error, and a mapped read of that block must kill a child
+  # process, which shows that the block is really bad. The job fails if the
+  # test did not run.
+  bad-sector:
+    name: bad sector (device-mapper)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: A bad sector is an error, not SIGBUS
+        run: |
+          set -o pipefail
+          cargo test --test read_from_file --no-run
+          test=$(cargo test --test read_from_file --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "read_from_file").executable')
+          sudo bash .github/scripts/bad-sector.sh "$test" \
+            --exact a_bad_sector_is_an_error_not_a_crash --nocapture 2>&1 | tee bad-sector.log
+          grep -q "bad sector tested" bad-sector.log
+
   # A full file system must fail `create_rw` and a growing `resize`
   # with ENOSPC, instead of the process dying with SIGBUS on a later
   # write through the mapping (fixed in 1.2.0). The regression test

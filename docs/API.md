@@ -48,6 +48,7 @@ Complete reference for public-facing APIs. Each item lists its signature, parame
   - [as_slice](#as_slice)
   - [as_slice_mut](#as_slice_mut)
   - [read_into](#read_into)
+  - [read_from_file](#read_from_file) (1.5.0)
   - [update_region](#update_region-1)
   - [try_as_slice / try_as_slice_mut / try_update_region](#try_as_slice--try_as_slice_mut--try_update_region) (1.1.0)
   - [flush](#flush-1)
@@ -869,6 +870,42 @@ mmap.read_into(50, &mut buffer)?;
 
 <br>
 
+### read_from_file
+
+```rust
+pub fn read_from_file(&self, offset: u64, buf: &mut [u8]) -> Result<()>
+```
+
+**Since 1.5.0.**
+
+**Description**: Copies the same bytes as `read_into`, but the operating system reads them from the file and the mapping is not touched. If the storage cannot deliver them (a bad sector, a lost network share, a file another program made shorter), you get an error; touching the mapping there kills the process with `SIGBUS` or `EXCEPTION_IN_PAGE_ERROR`. Only this call is protected: `as_slice` and `read_into` on the same range can still crash.
+
+Writes through this mapping that are not flushed yet are included, on Linux, macOS and Windows with a local file. Not for a file you opened for unbuffered I/O (`O_DIRECT`, `FILE_FLAG_NO_BUFFERING`), and network file systems may differ.
+
+**Parameters**:
+- `offset`: Starting byte offset
+- `buf`: Buffer to read into. After an error it may hold part of the data
+
+**Returns**: `Result<()>`
+
+**Errors**:
+- `MmapIoError::OutOfBounds` if the range exceeds the mapping
+- `MmapIoError::Io` with the system's error if the file cannot be read, or with `UnexpectedEof` if it is now shorter than the mapping. The system reads in larger pieces, so healthy bytes close to the damage may fail as well
+- `MmapIoError::InvalidMode` on a writable copy-on-write mapping, whose private changes are not in the file
+
+**Performance**: one system call per read, about 0.4 µs on top of `read_into` on Linux and 5 to 9 µs on Windows (cached file, Windows 11 / Linux in WSL2, AMD Ryzen 9 9950X3D). On a writable mapping, writers wait until the disk has answered. On Windows the call moves the cursor of the file handle.
+
+**Example**:
+```rust
+let mmap = MemoryMappedFile::open_ro("archive.bin")?;
+let mut block = [0u8; 4096];
+if let Err(MmapIoError::Io(e)) = mmap.read_from_file(8192, &mut block) {
+    eprintln!("this block is damaged: {e}");
+}
+```
+
+<br>
+
 ### update_region
 
 ```rust
@@ -945,7 +982,7 @@ pub fn flush(&self) -> Result<()>
 
 **Description**: Writes all dirty pages back to the file and waits for the OS to report them written. On a ReadWrite mapping it always flushes, whatever `pending_bytes()` says (before 1.1 it skipped the flush when the counter was zero, which under the default policy was always). Per platform: on Linux `fdatasync` on the file (since 1.2; for a shared file mapping this is what `msync(MS_SYNC)` does, and it runs without the mapping lock); `msync(MS_SYNC)` on macOS and other Unix, followed on macOS by `fsync` on the file (since 1.4.0: `msync` alone returns success there when the volume is full and the data was not written; neither issues `F_FULLFSYNC`, so the drive cache may still hold data); `FlushViewOfFile` + `FlushFileBuffers` on Windows. Resets `pending_bytes()` to 0. No-op for ReadOnly and CopyOnWrite.
 
-**When a flush fails**: treat `FlushFailed` as possible data loss for everything written since the last successful flush, not as something to retry. On Linux a failed write-back is reported once to the next `fdatasync` / `msync` through each open file, and on most file systems the page is then marked clean although its data never reached the disk, so a second `flush()` usually returns `Ok` without writing anything. Other systems do not document what they guarantee after a failed flush; assume the same. Since 1.3.0 the mapping remembers the first failure: every later `flush`, `flush_range` and policy flush of it (and of its clones), including the `EveryMillis` background thread, returns `FlushFailed` without flushing until `clear_flush_error()` is called. Recover by rewriting the data from your own copy, calling `clear_flush_error()`, and flushing again; or by dropping the mapping, reopening the file and checking it. A device error while *reading* a mapped page cannot be returned at all: it is `SIGBUS` on Unix and `EXCEPTION_IN_PAGE_ERROR` on Windows.
+**When a flush fails**: treat `FlushFailed` as possible data loss for everything written since the last successful flush, not as something to retry. On Linux a failed write-back is reported once to the next `fdatasync` / `msync` through each open file, and on most file systems the page is then marked clean although its data never reached the disk, so a second `flush()` usually returns `Ok` without writing anything. Other systems do not document what they guarantee after a failed flush; assume the same. Since 1.3.0 the mapping remembers the first failure: every later `flush`, `flush_range` and policy flush of it (and of its clones), including the `EveryMillis` background thread, returns `FlushFailed` without flushing until `clear_flush_error()` is called. Recover by rewriting the data from your own copy, calling `clear_flush_error()`, and flushing again; or by dropping the mapping, reopening the file and checking it. A device error while *reading* a mapped page cannot be returned at all: it is `SIGBUS` on Unix and `EXCEPTION_IN_PAGE_ERROR` on Windows. Read with [`read_from_file`](#read_from_file) where it must be an error.
 
 **Returns**: `Result<()>`
 

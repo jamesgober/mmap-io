@@ -36,6 +36,8 @@
 - **Opt-in surface.** Default features are `advise` + `iterator`. Everything else (`async`, `atomic`, `cow`, `locking`, `watch`, `hugepages`) is off by default to keep compile time tight.
 - **One mapping per file, checked.** Since 1.2 a process-wide registry refuses a second mapping that could change or truncate the bytes behind another one's borrows (a second `open_rw`, `write_mmap` or `create_mmap` on a mapped file, a reader next to a writer). Clone the handle instead; `unsafe` `allow_aliasing` on the builder is the explicit opt-out.
 - **No `SIGBUS` on a full disk.** Since 1.2 `create_rw` and a growing `resize` reserve the disk blocks up front (`fallocate` / `F_PREALLOCATE`), so a full disk is an `ENOSPC` error instead of a crash on a later write. `sparse(true)` on the builder keeps a file sparse on purpose.
+- **A disk error can be an error.** A bad sector under a mapping kills the process that touches it. Since 1.5 `read_from_file` reads the same bytes through the file and returns the error instead.
+- **All-or-nothing changes, as an add-on.** [`mmap-io-commit`](https://crates.io/crates/mmap-io-commit) changes several places of a mapped file so that a power cut leaves all of them or none.
 - **MSRV: 1.75.** Pinned and verified in CI.
 
 ## Quick start
