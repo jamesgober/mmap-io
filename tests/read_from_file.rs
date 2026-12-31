@@ -1,6 +1,9 @@
 //! `read_from_file`: the same bytes as `read_into`, but a disk that cannot
 //! deliver them is an error instead of the end of the process.
 
+// Miri cannot map files.
+#![cfg(not(miri))]
+
 use mmap_io::{MemoryMappedFile, MmapIoError, MmapMode};
 
 const LEN: usize = 200_000;
