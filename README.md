@@ -44,7 +44,7 @@
 
 ```toml
 [dependencies]
-mmap-io = "1.4"
+mmap-io = "1.5"
 ```
 
 ```rust
@@ -106,7 +106,7 @@ Default features:
 
 ```toml
 [dependencies]
-mmap-io = "1.4"
+mmap-io = "1.5"
 ```
 
 Enable async helpers:
