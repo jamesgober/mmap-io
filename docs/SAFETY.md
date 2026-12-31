@@ -26,7 +26,9 @@ that is undefined behaviour for a changed byte, and `SIGBUS` on Unix for
 a truncation. Use OS file locks or a protocol between processes; for
 files other processes may write, prefer the copying reads
 (`read_into`, `MmapReader`'s `Read`), which keep no borrow into the
-mapping after they return.
+mapping after they return. They still touch the mapping, so a truncation
+can crash them too; `read_from_file` (since 1.5.0) does not touch it and
+returns an error.
 The `mmap_io::raw` tier adds `unsafe fn` file-backed constructors
 (`RawMmap::map`, `RawMmapMut::map_mut`, `RawMmapOptions::map`,
 `map_mut`, `map_copy`) for the reason given in category 8 below.
@@ -59,7 +61,7 @@ The `mmap_io::raw` tier adds `unsafe fn` file-backed constructors
 | `MappedSlice` from `as_slice` / `Segment::as_slice` (RW / writable COW only) | `update_region` (for the copy) |
 | `chunks()` / `pages()` iterators **and every item they yield** | `as_slice_mut` / `SegmentMut::as_slice_mut` (`MappedSliceMut`) |
 | `AtomicView` / `AtomicSliceView` | `chunks_mut().for_each_mut` |
-| `read_into`, `touch_pages*`, `flush`, `flush_range`, `advise`, `lock`/`unlock` (for the duration of the call) | `resize` |
+| `read_into`, `read_from_file`, `touch_pages*`, `flush`, `flush_range`, `advise`, `lock`/`unlock` (for the duration of the call) | `resize` |
 
 Consequences callers must know:
 
