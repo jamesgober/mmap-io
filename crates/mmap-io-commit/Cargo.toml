@@ -1,0 +1,24 @@
+[package]
+name = "mmap-io-commit"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+description = "All-or-nothing changes to memory-mapped files: after a crash or power cut, each commit is there completely or not at all."
+keywords = ["mmap", "transaction", "journal", "durability", "crash-safe"]
+categories = ["filesystem", "database-implementations"]
+homepage = "https://github.com/jamesgober/mmap-io"
+repository = "https://github.com/jamesgober/mmap-io"
+documentation = "https://docs.rs/mmap-io-commit"
+authors = ["James Gober <me@jamesgober.com>"]
+
+[dependencies]
+mmap-io = { version = "1.4.2", path = "../..", default-features = false }
+
+# `flock`, so that two processes cannot open the same file for commits.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
