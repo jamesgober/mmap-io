@@ -262,24 +262,33 @@ live `&` / `&mut` the crate handed out. `MemoryMappedFile::as_mut_ptr`
 adds the whole mapping length to `pending_bytes()`, since writes
 through the pointer are invisible to the crate.
 
-### 8. Raw mapping layer (`src/raw/`)
+### 8. Raw mapping layer (`crates/mmap-lib`)
 
-`mmap_io::raw` is the platform layer (`RawMmap`, `RawMmapMut`,
-`RawMmapOptions`) intended to replace the `memmap2` dependency. It is
-split so that the arithmetic and the syscalls can be reviewed apart:
+The platform layer is a crate of its own, `mmap-lib` (`Mmap`, `MmapMut`,
+`MmapOptions`). `mmap_io::raw` is a re-export of it under the names
+`RawMmap`, `RawMmapMut` and `RawMmapOptions`. It is split so that the arithmetic and the syscalls can
+be reviewed apart:
 
 - `range.rs`: pure, `unsafe`-free offset and length arithmetic. Runs
   under Miri.
-- `unix.rs`: `mmap` / `msync` / `munmap` / `mprotect`, plus `madvise`
-  (feature `advise`), `mlock` / `munlock` (feature `locking`) and
-  `sync_file_range` (Linux), via `libc`.
+- `unix.rs`: `mmap` / `msync` / `munmap` / `mprotect`, plus `madvise`,
+  `mlock` / `munlock`, `fsync` and `sync_file_range` (Linux), via `libc`.
 - `windows.rs`: `CreateFileMappingW` / `MapViewOfFile` /
   `FlushViewOfFile` / `UnmapViewOfFile` / `VirtualProtect` /
   `GetSystemInfo`, plus `PrefetchVirtualMemory` and `VirtualLock` /
   `VirtualUnlock`, declared by hand with `extern "system"` (no
   `windows-sys`).
 - `stub.rs`: every constructor returns `Unsupported`.
-- `mod.rs`: the owning `Mapping` type, `Deref`, `Drop`, `Send`/`Sync`.
+- `lib.rs`: the owning `Mapping` type, `Deref`, `Drop`, `Send`/`Sync`.
+- `mem.rs`: `advise`, `lock` and `unlock` by address, `unsafe fn` because
+  they cannot check that the range is mapped. `MemoryMappedFile` calls
+  them under its own guard, with a range it has validated.
+- `file.rs`: `fsync` and `start_writeback`, safe: they take a `&File` and
+  no memory.
+
+`MmapOptions::assume_file_len` skips asking the system for the length of
+the file. It is `unsafe`: a length larger than the file would let a window
+past its end through the check, and touching that faults.
 
 **Why the file-backed constructors are `unsafe fn`.** A mapping hands
 out `&[u8]` (and `&mut [u8]` for `RawMmapMut`), and Rust assumes the
@@ -534,8 +543,8 @@ could conflict (category 1).
   `read_into`, `update_region`, `raw_map`.
 - Regression tests for the soundness fixes:
   `tests/soundness_regressions.rs`.
-- Raw layer: `tests/raw_mapping.rs`, `tests/raw_concurrency.rs`,
-  `tests/raw_leak.rs`, `tests/raw_proptest.rs`.
+- Raw layer: `mapping.rs`, `concurrency.rs`, `leak.rs`,
+  `ranges_proptest.rs` and `system_calls.rs` in `crates/mmap-lib/tests`.
 - Miri runs the pure offset and length arithmetic in
-  `src/raw/range.rs`; it cannot execute the `mmap` family of syscalls,
+  `crates/mmap-lib/src/range.rs`; it cannot execute the `mmap` family of syscalls,
   so the FFI tests are skipped under Miri.

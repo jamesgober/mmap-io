@@ -497,6 +497,7 @@ dependencies = [
  "libc",
  "log",
  "loom",
+ "mmap-lib",
  "notify",
  "parking_lot",
  "parking_lot_core",
@@ -511,6 +512,15 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "mmap-io",
+ "tempfile",
+]
+
+[[package]]
+name = "mmap-lib"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "proptest",
  "tempfile",
 ]
 

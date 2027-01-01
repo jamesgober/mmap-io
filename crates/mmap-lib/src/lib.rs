@@ -1,41 +1,34 @@
-//! Raw memory mappings: the thin platform layer under
-//! [`MemoryMappedFile`](crate::MemoryMappedFile). Use that type unless
-//! you need a bare mapping without locks, flush policy or path tracking.
+//! Memory mapping for library authors: files and anonymous memory, with
+//! checked ranges and errors instead of surprises.
 //!
-//! This module owns the operating-system calls that create, flush and
-//! release a mapping (`mmap` / `msync` / `munmap` on Unix,
-//! `CreateFileMappingW` / `MapViewOfFile` / `FlushViewOfFile` /
-//! `UnmapViewOfFile` on Windows) and nothing else: no locks, no flush
-//! policy, no path bookkeeping. It returns [`std::io::Result`] so it
-//! can be used without [`MmapIoError`](crate::MmapIoError).
+//! This crate makes the operating system calls that create, flush and
+//! release a mapping, and nothing else: no locks, no policy, no threads. It
+//! depends on `libc` on Unix and on nothing on Windows.
 //!
-//! The API follows the shape of the `memmap2` crate so code written
-//! against it ports by renaming types:
+//! To read, share or change files in an application, use
+//! [`mmap-io`](https://docs.rs/mmap-io), which is built on this crate and
+//! needs no `unsafe`.
 //!
-//! | `memmap2`     | `mmap_io::raw`     |
-//! |---------------|--------------------|
-//! | `Mmap`        | [`RawMmap`]        |
-//! | `MmapMut`     | [`RawMmapMut`]     |
-//! | `MmapOptions` | [`RawMmapOptions`] |
+//! The names are those of `memmap2`: [`Mmap`], [`MmapMut`],
+//! [`MmapOptions`]. See [the README](https://crates.io/crates/mmap-lib) for
+//! what differs.
 //!
 //! # Types
 //!
-//! - [`RawMmap`]: read-only, shared view of a file. Derefs to `[u8]`.
-//! - [`RawMmapMut`]: writable view. Shared with the file
-//!   ([`RawMmapOptions::map_mut`]), private copy-on-write
-//!   ([`RawMmapOptions::map_copy`]), or anonymous
-//!   ([`RawMmapMut::map_anon`]). Derefs to `[u8]` and `mut [u8]`.
-//! - [`RawMmapOptions`]: builder for an offset / length window.
-//!
-// Keep all docs of this module here, none on `mod raw` in lib.rs: with
-// docs in both places, rustdoc resolves these links in the parent's
-// scope before Rust 1.101 and in this one since.
+//! - [`Mmap`]: read-only, shared view of a file. Derefs to `[u8]`.
+//! - [`MmapMut`]: writable view. Shared with the file
+//!   ([`MmapOptions::map_mut`]), private copy-on-write
+//!   ([`MmapOptions::map_copy`]), or anonymous
+//!   ([`MmapMut::map_anon`]). Derefs to `[u8]` and `mut [u8]`.
+//! - [`MmapOptions`]: builder for an offset / length window.
+//! - [`mem`] and [`file`](mod@file): the same system calls for code that keeps its own
+//!   bookkeeping.
 //!
 //! # Guarantees
 //!
 //! - Every `(offset, len)` is validated with checked arithmetic before
 //!   any pointer is formed or any syscall is made. Invalid ranges
-//!   return `io::ErrorKind::InvalidInput`; nothing in this module
+//!   return `io::ErrorKind::InvalidInput`; nothing in this crate
 //!   panics on caller input.
 //! - A window that would extend past the end of the file is rejected
 //!   up front instead of producing a mapping that faults (`SIGBUS`) on
@@ -63,11 +56,11 @@
 //!
 //! ```
 //! use std::fs::OpenOptions;
-//! use mmap_io::raw::{RawMmap, RawMmapMut};
+//! use mmap_lib::{Mmap, MmapMut};
 //!
 //! # fn main() -> std::io::Result<()> {
 //! let dir = tempfile::tempdir()?;
-//! let path = dir.path().join("raw.bin");
+//! let path = dir.path().join("data.bin");
 //! let file = OpenOptions::new()
 //!     .read(true)
 //!     .write(true)
@@ -78,16 +71,20 @@
 //!
 //! // SAFETY: the file is private to this example; nothing else
 //! // modifies or truncates it while the mappings are alive.
-//! let mut rw = unsafe { RawMmapMut::map_mut(&file)? };
+//! let mut rw = unsafe { MmapMut::map_mut(&file)? };
 //! rw[..5].copy_from_slice(b"hello");
 //! rw.flush()?;
 //! drop(rw);
 //!
-//! let ro = unsafe { RawMmap::map(&file)? };
+//! let ro = unsafe { Mmap::map(&file)? };
 //! assert_eq!(&ro[..5], b"hello");
 //! # Ok(())
 //! # }
 //! ```
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![deny(missing_docs)]
+#![doc(html_root_url = "https://docs.rs/mmap-lib")]
 
 use std::fmt;
 use std::fs::File;
@@ -96,14 +93,19 @@ use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 use std::slice;
 
+/// Compiles and runs the example in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
+pub mod file;
+pub mod mem;
 mod range;
 
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
 use unix as os;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-pub(crate) use unix::fsync;
 
 #[cfg(windows)]
 mod windows;
@@ -145,14 +147,13 @@ pub(crate) enum Kind {
 
 impl Kind {
     /// Private memory: `MADV_DONTNEED` discards its contents.
-    #[cfg(feature = "advise")]
     fn is_private(self) -> bool {
         matches!(self, Kind::Copy | Kind::Anon)
     }
 }
 
-/// Page protection for [`RawMmap::make_mut`] and
-/// [`RawMmapMut::make_read_only`].
+/// Page protection for [`Mmap::make_mut`] and
+/// [`MmapMut::make_read_only`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Protection {
     /// `PROT_READ` / `PAGE_READONLY`.
@@ -163,7 +164,7 @@ pub(crate) enum Protection {
     WriteCopy,
 }
 
-/// Optional mapping flags set through [`RawMmapOptions`].
+/// Optional mapping flags set through [`MmapOptions`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct MapFlags {
     /// `MAP_POPULATE` (Linux / Android).
@@ -182,74 +183,21 @@ pub(crate) enum FlushMode {
     Async,
 }
 
-/// Granularity at which the OS places the start of a file mapping:
-/// the page size on Unix, the allocation granularity on Windows
-/// (typically 64 KiB).
-///
-/// The raw constructors accept any offset and align it internally, so
-/// callers do not need this value to create a mapping. It is useful
-/// for choosing offsets that waste no address space and for tests
-/// that probe alignment edges.
-///
-/// # Errors
-///
-/// Returns an error if the OS reports a value that is not a non-zero
-/// power of two, and `io::ErrorKind::Unsupported` on targets without a
-/// mapping backend.
-///
-/// # Example
-///
-/// ```
-/// let gran = mmap_io::raw::offset_granularity()?;
-/// assert!(gran.is_power_of_two());
-/// # Ok::<(), std::io::Error>(())
-/// ```
-pub fn offset_granularity() -> io::Result<usize> {
-    os::offset_granularity()
-}
-
-/// Apply `advice` to `count` bytes at `addr`: the platform call behind
-/// [`RawMmap::advise_range`], for the managed layer, which validates
-/// ranges against its own locked mapping.
-///
-/// # Safety
-///
-/// `addr` must be page aligned and `[addr, addr + count)` must lie
-/// inside a live mapping created by this module, with `count > 0`, for
-/// the duration of the call. `DontNeed` must not be applied to private
-/// (copy-on-write or anonymous) memory while any reference into the
-/// range may be alive.
-#[cfg(feature = "advise")]
-pub(crate) unsafe fn advise_span(
-    addr: *mut u8,
-    count: usize,
-    advice: crate::advise::MmapAdvice,
-) -> io::Result<()> {
-    // SAFETY: forwarded caller contract, identical to `os::advise`'s.
-    unsafe { os::advise(addr, count, advice) }
-}
-
-/// Lock or unlock `count` bytes at `addr`: the platform call behind
-/// [`RawMmap::lock`], for the managed layer.
-///
-/// # Safety
-///
-/// `addr` must be page aligned and `[addr, addr + count)` must lie
-/// inside a live mapping created by this module, with `count > 0`, for
-/// the duration of the call.
-#[cfg(feature = "locking")]
-pub(crate) unsafe fn lock_span(addr: *mut u8, count: usize, lock: bool) -> io::Result<()> {
-    // SAFETY: forwarded caller contract, identical to `os::lock`'s.
-    unsafe { os::lock(addr, count, lock) }
-}
-
-/// Start write-back of the dirty page-cache pages of `file` in
-/// `[offset, offset + len)` without waiting
-/// (`sync_file_range(SYNC_FILE_RANGE_WRITE)`). Not durable. Linux only;
-/// used by `MemoryMappedFile::schedule_flush_range`.
-#[cfg(target_os = "linux")]
-pub(crate) fn start_writeback(file: &File, offset: u64, len: u64) -> io::Result<()> {
-    os::start_writeback(file, offset, len)
+/// What the program will do with a range of memory. Every value is a hint
+/// that the OS may ignore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Advice {
+    /// Nothing special. Takes back an earlier `Random` or `Sequential`.
+    Normal,
+    /// Access in random order: do not read ahead.
+    Random,
+    /// Access from start to end: read ahead further.
+    Sequential,
+    /// Access soon: start reading the range in.
+    WillNeed,
+    /// No access soon: the pages may be dropped. On private memory this
+    /// throws the contents away, so the checked methods refuse it there.
+    DontNeed,
 }
 
 /// One OS mapping, or the empty placeholder.
@@ -282,7 +230,7 @@ struct Mapping {
 // thread. The Windows `Backing::Shared` variant holds a `File`, which
 // is itself `Send + Sync`. Through `&Mapping` the public types only
 // produce `&[u8]` and raw pointers; `&mut [u8]` is produced only from
-// `&mut RawMmapMut`, so the borrow checker rules out data races inside
+// `&mut MmapMut`, so the borrow checker rules out data races inside
 // the process. Modification from outside the process is excluded by
 // the `# Safety` contract of the file-backed constructors.
 unsafe impl Send for Mapping {}
@@ -364,7 +312,7 @@ impl Mapping {
     #[inline]
     fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: as in `as_slice`, plus: only called for writable
-        // mappings (`RawMmapMut`), and `&mut self` guarantees no other
+        // mappings (`MmapMut`), and `&mut self` guarantees no other
         // borrow of the bytes exists in safe code.
         unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
@@ -404,16 +352,10 @@ impl Mapping {
         unsafe { os::flush(addr, count, &self.backing, mode) }
     }
 
-    #[cfg(feature = "advise")]
-    fn advise(
-        &self,
-        advice: crate::advise::MmapAdvice,
-        offset: usize,
-        len: usize,
-    ) -> io::Result<()> {
+    fn advise(&self, advice: Advice, offset: usize, len: usize) -> io::Result<()> {
         // Validate first so a bad range is reported as a range error.
         let span = self.span(offset, len)?;
-        if advice == crate::advise::MmapAdvice::DontNeed && self.kind.is_private() {
+        if advice == Advice::DontNeed && self.kind.is_private() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "DontNeed is refused on private (copy-on-write or anonymous) mappings: \
@@ -441,7 +383,6 @@ impl Mapping {
         unsafe { os::advise(addr, count, advice) }
     }
 
-    #[cfg(feature = "locking")]
     fn lock(&self, lock: bool) -> io::Result<()> {
         let Some((addr, count)) = self.span(0, self.len)? else {
             return Ok(());
@@ -502,41 +443,42 @@ impl Drop for Mapping {
 /// Builder for a mapping window: file offset, length, and optional
 /// flags ([`populate`](Self::populate), [`huge`](Self::huge)).
 ///
-/// Mirrors `memmap2::MmapOptions` for the options mmap-io uses
+/// Mirrors `memmap2::MmapOptions` for these options
 /// (`offset`, `len`, `populate`, `huge`). The constructors that map a file are `unsafe`;
-/// see [`RawMmapOptions::map`] for the contract.
+/// see [`MmapOptions::map`] for the contract.
 ///
 /// # Example
 ///
 /// ```
 /// use std::io::Write;
-/// use mmap_io::raw::RawMmapOptions;
+/// use mmap_lib::MmapOptions;
 ///
 /// # fn main() -> std::io::Result<()> {
 /// let mut file = tempfile::tempfile()?;
 /// file.write_all(b"0123456789")?;
 ///
 /// // SAFETY: the temporary file is private to this example.
-/// let window = unsafe { RawMmapOptions::new().offset(3).len(4).map(&file)? };
+/// let window = unsafe { MmapOptions::new().offset(3).len(4).map(&file)? };
 /// assert_eq!(&window[..], b"3456");
 /// # Ok(())
 /// # }
 /// ```
 #[derive(Debug, Clone, Default)]
-pub struct RawMmapOptions {
+pub struct MmapOptions {
     offset: u64,
     len: Option<usize>,
+    file_len: Option<u64>,
     flags: MapFlags,
 }
 
-impl RawMmapOptions {
+impl MmapOptions {
     /// Options for a window starting at offset 0 and running to the end
     /// of the file.
     ///
     /// # Example
     ///
     /// ```
-    /// let opts = mmap_io::raw::RawMmapOptions::new();
+    /// let opts = mmap_lib::MmapOptions::new();
     /// # let _ = opts;
     /// ```
     #[must_use]
@@ -544,6 +486,7 @@ impl RawMmapOptions {
         Self {
             offset: 0,
             len: None,
+            file_len: None,
             flags: MapFlags {
                 populate: false,
                 huge: false,
@@ -558,7 +501,7 @@ impl RawMmapOptions {
     /// # Example
     ///
     /// ```
-    /// let mut opts = mmap_io::raw::RawMmapOptions::new();
+    /// let mut opts = mmap_lib::MmapOptions::new();
     /// opts.offset(4096);
     /// ```
     pub fn offset(&mut self, offset: u64) -> &mut Self {
@@ -573,7 +516,7 @@ impl RawMmapOptions {
     /// # Example
     ///
     /// ```
-    /// let mut opts = mmap_io::raw::RawMmapOptions::new();
+    /// let mut opts = mmap_lib::MmapOptions::new();
     /// opts.offset(10).len(20);
     /// ```
     pub fn len(&mut self, len: usize) -> &mut Self {
@@ -590,7 +533,7 @@ impl RawMmapOptions {
     /// # Example
     ///
     /// ```
-    /// let anon = mmap_io::raw::RawMmapOptions::new().len(8192).populate().map_anon()?;
+    /// let anon = mmap_lib::MmapOptions::new().len(8192).populate().map_anon()?;
     /// assert_eq!(anon.len(), 8192);
     /// # Ok::<(), std::io::Error>(())
     /// ```
@@ -602,21 +545,19 @@ impl RawMmapOptions {
     /// Back an anonymous mapping ([`map_anon`](Self::map_anon)) with
     /// explicit huge pages: `MAP_HUGETLB` on Linux and Android, using
     /// the default huge page size from `/proc/meminfo`. The OS mapping
-    /// is rounded up to whole huge pages; [`RawMmapMut::len`] still
+    /// is rounded up to whole huge pages; [`MmapMut::len`] still
     /// reports the requested length.
     ///
     /// Huge pages must be reserved by the administrator
     /// (`vm.nr_hugepages`); without them `map_anon` fails with the OS
-    /// error (usually `ENOMEM`) and does not fall back. Use
-    /// `AnonymousMmap::with_huge_pages`
-    /// (feature `hugepages`) for a mapping that falls back to normal
-    /// pages. Ignored for file mappings and on other platforms (Windows
+    /// error (usually `ENOMEM`) and does not fall back. Try
+    /// again without this option if normal pages will do. Ignored for file mappings and on other platforms (Windows
     /// large pages need `SeLockMemoryPrivilege` and are not used).
     ///
     /// # Example
     ///
     /// ```
-    /// let mut opts = mmap_io::raw::RawMmapOptions::new();
+    /// let mut opts = mmap_lib::MmapOptions::new();
     /// opts.len(2 * 1024 * 1024).huge();
     /// // On Linux this fails unless huge pages are reserved.
     /// if let Ok(map) = opts.map_anon() {
@@ -628,32 +569,43 @@ impl RawMmapOptions {
         self
     }
 
+    /// Say how long the file is, instead of having every call ask the OS.
+    /// For code that has just read the length anyway.
+    ///
+    /// # Safety
+    ///
+    /// Whenever this value maps a file, `len` must not be larger than that
+    /// file. The window is checked against it, and a window past the real
+    /// end of the file faults (`SIGBUS`) when it is touched.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use mmap_lib::MmapOptions;
+    ///
+    /// let file = tempfile::tempfile()?;
+    /// file.set_len(100)?;
+    /// let len = file.metadata()?.len();
+    /// // SAFETY: the file is private to this example, and `len` is its length.
+    /// let map = unsafe { MmapOptions::new().assume_file_len(len).map(&file)? };
+    /// assert_eq!(map.len(), 100);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub unsafe fn assume_file_len(&mut self, len: u64) -> &mut Self {
+        self.file_len = Some(len);
+        self
+    }
+
     /// Validate the window against `file` and create the OS mapping.
     ///
     /// # Safety
     ///
-    /// Same contract as [`RawMmapOptions::map`].
+    /// Same contract as [`MmapOptions::map`].
     unsafe fn map_impl(&self, file: &File, access: Access) -> io::Result<Mapping> {
-        let file_len = file.metadata()?.len();
-        // SAFETY: forwarded caller contract; `file_len` was just read.
-        unsafe { self.map_impl_len(file, access, file_len) }
-    }
-
-    /// [`map_impl`](Self::map_impl) with the file length supplied by
-    /// the caller instead of read from the OS.
-    ///
-    /// # Safety
-    ///
-    /// Same contract as [`RawMmapOptions::map`], and `file_len` must be
-    /// no larger than the file's current length: the window is checked
-    /// against it, and a window past the real end of the file faults
-    /// (`SIGBUS`) when touched.
-    unsafe fn map_impl_len(
-        &self,
-        file: &File,
-        access: Access,
-        file_len: u64,
-    ) -> io::Result<Mapping> {
+        let file_len = match self.file_len {
+            Some(len) => len,
+            None => file.metadata()?.len(),
+        };
         let gran = os::offset_granularity()?;
         let len = range::resolve_len(file_len, self.offset, self.len, range::MAX_LEN)?;
         let layout = range::layout(self.offset, len, gran, range::MAX_LEN)?;
@@ -717,24 +669,24 @@ impl RawMmapOptions {
     ///
     /// ```
     /// use std::io::Write;
-    /// use mmap_io::raw::RawMmapOptions;
+    /// use mmap_lib::MmapOptions;
     ///
     /// # fn main() -> std::io::Result<()> {
     /// let mut file = tempfile::tempfile()?;
     /// file.write_all(b"abcdef")?;
     /// // SAFETY: the temporary file is private to this example.
-    /// let map = unsafe { RawMmapOptions::new().offset(2).map(&file)? };
+    /// let map = unsafe { MmapOptions::new().offset(2).map(&file)? };
     /// assert_eq!(&map[..], b"cdef");
     /// # Ok(())
     /// # }
     /// ```
-    pub unsafe fn map(&self, file: &File) -> io::Result<RawMmap> {
+    pub unsafe fn map(&self, file: &File) -> io::Result<Mmap> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.map_impl(file, Access::Read) }.map(|map| RawMmap { map })
+        unsafe { self.map_impl(file, Access::Read) }.map(|map| Mmap { map })
     }
 
     /// Create a writable mapping of the window that is shared with the
-    /// file: writes reach the file (after [`RawMmapMut::flush`] for
+    /// file: writes reach the file (after [`MmapMut::flush`] for
     /// durability) and are visible to other mappings of it.
     ///
     /// The file must be opened for reading and writing.
@@ -754,27 +706,27 @@ impl RawMmapOptions {
     /// # Example
     ///
     /// ```
-    /// use mmap_io::raw::RawMmapOptions;
+    /// use mmap_lib::MmapOptions;
     ///
     /// # fn main() -> std::io::Result<()> {
     /// let file = tempfile::tempfile()?;
     /// file.set_len(8192)?;
     /// // SAFETY: the temporary file is private to this example.
-    /// let mut map = unsafe { RawMmapOptions::new().offset(4096).map_mut(&file)? };
+    /// let mut map = unsafe { MmapOptions::new().offset(4096).map_mut(&file)? };
     /// map[0] = 7;
     /// map.flush()?;
     /// # Ok(())
     /// # }
     /// ```
-    pub unsafe fn map_mut(&self, file: &File) -> io::Result<RawMmapMut> {
+    pub unsafe fn map_mut(&self, file: &File) -> io::Result<MmapMut> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.map_impl(file, Access::Write) }.map(|map| RawMmapMut { map })
+        unsafe { self.map_impl(file, Access::Write) }.map(|map| MmapMut { map })
     }
 
     /// Create a private copy-on-write mapping of the window
     /// (`MAP_PRIVATE` on Unix, `PAGE_WRITECOPY` / `FILE_MAP_COPY` on
     /// Windows). Writes stay in this process and never reach the file;
-    /// [`RawMmapMut::flush`] is a no-op that returns `Ok`.
+    /// [`MmapMut::flush`] is a no-op that returns `Ok`.
     ///
     /// The file only needs to be opened for reading.
     ///
@@ -793,71 +745,21 @@ impl RawMmapOptions {
     ///
     /// ```
     /// use std::io::Write;
-    /// use mmap_io::raw::RawMmapOptions;
+    /// use mmap_lib::MmapOptions;
     ///
     /// # fn main() -> std::io::Result<()> {
     /// let mut file = tempfile::tempfile()?;
     /// file.write_all(b"original")?;
     /// // SAFETY: the temporary file is private to this example.
-    /// let mut cow = unsafe { RawMmapOptions::new().map_copy(&file)? };
+    /// let mut cow = unsafe { MmapOptions::new().map_copy(&file)? };
     /// cow[..4].copy_from_slice(b"EDIT");
     /// assert_eq!(&cow[..], b"EDITinal");
     /// # Ok(())
     /// # }
     /// ```
-    pub unsafe fn map_copy(&self, file: &File) -> io::Result<RawMmapMut> {
+    pub unsafe fn map_copy(&self, file: &File) -> io::Result<MmapMut> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.map_impl(file, Access::Copy) }.map(|map| RawMmapMut { map })
-    }
-
-    /// [`map`](Self::map) for a caller that already knows the file's
-    /// length (the managed layer reads it with the file's identity, in
-    /// one `fstat`), so the OS is not asked again.
-    ///
-    /// # Safety
-    ///
-    /// Same contract as [`map`](Self::map), and `file_len` must be no
-    /// larger than the file's current length.
-    pub(crate) unsafe fn map_with_file_len(
-        &self,
-        file: &File,
-        file_len: u64,
-    ) -> io::Result<RawMmap> {
-        // SAFETY: forwarded caller contract.
-        unsafe { self.map_impl_len(file, Access::Read, file_len) }.map(|map| RawMmap { map })
-    }
-
-    /// [`map_mut`](Self::map_mut) with a known file length; see
-    /// [`map_with_file_len`](Self::map_with_file_len).
-    ///
-    /// # Safety
-    ///
-    /// Same contract as [`map_mut`](Self::map_mut), and `file_len` must
-    /// be no larger than the file's current length.
-    pub(crate) unsafe fn map_mut_with_file_len(
-        &self,
-        file: &File,
-        file_len: u64,
-    ) -> io::Result<RawMmapMut> {
-        // SAFETY: forwarded caller contract.
-        unsafe { self.map_impl_len(file, Access::Write, file_len) }.map(|map| RawMmapMut { map })
-    }
-
-    /// [`map_copy`](Self::map_copy) with a known file length; see
-    /// [`map_with_file_len`](Self::map_with_file_len).
-    ///
-    /// # Safety
-    ///
-    /// Same contract as [`map_copy`](Self::map_copy), and `file_len`
-    /// must be no larger than the file's current length.
-    #[cfg(feature = "cow")]
-    pub(crate) unsafe fn map_copy_with_file_len(
-        &self,
-        file: &File,
-        file_len: u64,
-    ) -> io::Result<RawMmapMut> {
-        // SAFETY: forwarded caller contract.
-        unsafe { self.map_impl_len(file, Access::Copy, file_len) }.map(|map| RawMmapMut { map })
+        unsafe { self.map_impl(file, Access::Copy) }.map(|map| MmapMut { map })
     }
 
     /// Create a private, zero-filled anonymous mapping of the configured
@@ -876,16 +778,16 @@ impl RawMmapOptions {
     /// # Example
     ///
     /// ```
-    /// let mut anon = mmap_io::raw::RawMmapOptions::new().len(4096).map_anon()?;
+    /// let mut anon = mmap_lib::MmapOptions::new().len(4096).map_anon()?;
     /// assert!(anon.iter().all(|&b| b == 0));
     /// anon[0] = 1;
     /// # Ok::<(), std::io::Error>(())
     /// ```
-    pub fn map_anon(&self) -> io::Result<RawMmapMut> {
+    pub fn map_anon(&self) -> io::Result<MmapMut> {
         let gran = os::offset_granularity()?;
         let layout = range::layout(0, self.len.unwrap_or(0), gran, range::MAX_LEN)?;
         if layout.len == 0 {
-            return Ok(RawMmapMut {
+            return Ok(MmapMut {
                 map: Mapping::empty(gran, Kind::Anon),
             });
         }
@@ -894,7 +796,7 @@ impl RawMmapOptions {
         let (base, backing, os_len) = unsafe { os::map_anon(layout.map_len, self.flags)? };
         // SAFETY: fresh mapping of `os_len >= map_len` bytes with
         // `len > 0`, owned by nobody else.
-        Ok(RawMmapMut {
+        Ok(MmapMut {
             map: unsafe { Mapping::from_os(base, &layout, os_len, backing, Kind::Anon) },
         })
     }
@@ -902,45 +804,45 @@ impl RawMmapOptions {
 
 /// A read-only, shared memory mapping of a file window.
 ///
-/// Derefs to `[u8]`. Created with [`RawMmap::map`] or
-/// [`RawMmapOptions::map`]. The mapping is released when the value is
+/// Derefs to `[u8]`. Created with [`Mmap::map`] or
+/// [`MmapOptions::map`]. The mapping is released when the value is
 /// dropped; it does not keep the `File` open in Rust terms, but the OS
 /// keeps the underlying file alive until the mapping is gone.
 ///
-/// `RawMmap` is `Send + Sync`: any number of threads may read it
+/// `Mmap` is `Send + Sync`: any number of threads may read it
 /// concurrently.
 ///
 /// # Example
 ///
 /// ```
 /// use std::io::Write;
-/// use mmap_io::raw::RawMmap;
+/// use mmap_lib::Mmap;
 ///
 /// # fn main() -> std::io::Result<()> {
 /// let mut file = tempfile::tempfile()?;
 /// file.write_all(b"data")?;
 /// // SAFETY: the temporary file is private to this example.
-/// let map = unsafe { RawMmap::map(&file)? };
+/// let map = unsafe { Mmap::map(&file)? };
 /// drop(file); // the mapping stays valid
 /// assert_eq!(&*map, b"data");
 /// # Ok(())
 /// # }
 /// ```
-pub struct RawMmap {
+pub struct Mmap {
     map: Mapping,
 }
 
-impl RawMmap {
+impl Mmap {
     /// Map the whole file read-only. Equivalent to
-    /// `RawMmapOptions::new().map(file)`.
+    /// `MmapOptions::new().map(file)`.
     ///
     /// # Safety
     ///
-    /// See [`RawMmapOptions::map`].
+    /// See [`MmapOptions::map`].
     ///
     /// # Errors
     ///
-    /// See [`RawMmapOptions::map`].
+    /// See [`MmapOptions::map`].
     ///
     /// # Example
     ///
@@ -950,14 +852,14 @@ impl RawMmap {
     /// let mut file = tempfile::tempfile()?;
     /// file.write_all(b"xyz")?;
     /// // SAFETY: the temporary file is private to this example.
-    /// let map = unsafe { mmap_io::raw::RawMmap::map(&file)? };
+    /// let map = unsafe { mmap_lib::Mmap::map(&file)? };
     /// assert_eq!(map.len(), 3);
     /// # Ok(())
     /// # }
     /// ```
     pub unsafe fn map(file: &File) -> io::Result<Self> {
         // SAFETY: forwarded caller contract.
-        unsafe { RawMmapOptions::new().map(file) }
+        unsafe { MmapOptions::new().map(file) }
     }
 
     /// Length of the window in bytes.
@@ -968,7 +870,7 @@ impl RawMmap {
     /// # fn main() -> std::io::Result<()> {
     /// let file = tempfile::tempfile()?;
     /// // SAFETY: the temporary file is private to this example.
-    /// let map = unsafe { mmap_io::raw::RawMmap::map(&file)? };
+    /// let map = unsafe { mmap_lib::Mmap::map(&file)? };
     /// assert_eq!(map.len(), 0);
     /// # Ok(())
     /// # }
@@ -987,7 +889,7 @@ impl RawMmap {
     /// # fn main() -> std::io::Result<()> {
     /// let file = tempfile::tempfile()?;
     /// // SAFETY: the temporary file is private to this example.
-    /// let map = unsafe { mmap_io::raw::RawMmap::map(&file)? };
+    /// let map = unsafe { mmap_lib::Mmap::map(&file)? };
     /// assert!(map.is_empty());
     /// # Ok(())
     /// # }
@@ -1009,7 +911,7 @@ impl RawMmap {
     /// let mut file = tempfile::tempfile()?;
     /// file.write_all(b"q")?;
     /// // SAFETY: the temporary file is private to this example.
-    /// let map = unsafe { mmap_io::raw::RawMmap::map(&file)? };
+    /// let map = unsafe { mmap_lib::Mmap::map(&file)? };
     /// // SAFETY: the window is one byte long and alive.
     /// assert_eq!(unsafe { *map.as_ptr() }, b'q');
     /// # Ok(())
@@ -1022,28 +924,28 @@ impl RawMmap {
     }
 }
 
-impl RawMmap {
+impl Mmap {
     /// Give the mapping write access, consuming it (`mprotect` on Unix,
     /// `VirtualProtect` on Windows).
     ///
-    /// For a mapping that came from [`RawMmapMut::make_read_only`] this
+    /// For a mapping that came from [`MmapMut::make_read_only`] this
     /// restores the original access: shared writes reach the file,
     /// copy-on-write and anonymous mappings stay private.
     ///
-    /// For a mapping created read-only ([`RawMmap::map`] /
-    /// [`RawMmapOptions::map`]):
+    /// For a mapping created read-only ([`Mmap::map`] /
+    /// [`MmapOptions::map`]):
     ///
     /// - **Unix**: the file must have been opened for writing, or the
     ///   call fails with the OS permission error (`EACCES`). The result
-    ///   is a shared writable mapping; [`RawMmapMut::flush`] writes it
+    ///   is a shared writable mapping; [`MmapMut::flush`] writes it
     ///   back. The writes are visible to every other mapping of the file,
     ///   which is covered by the `# Safety` contract the mapping was
     ///   created under: nothing else may hold a borrow of those bytes
     ///   while they are written.
     /// - **Windows**: always fails with `io::ErrorKind::Unsupported`. The
     ///   view belongs to a `PAGE_READONLY` section, which can never be
-    ///   made writable. Map with [`RawMmapOptions::map_mut`] and use
-    ///   [`RawMmapMut::make_read_only`] when a mapping has to switch.
+    ///   made writable. Map with [`MmapOptions::map_mut`] and use
+    ///   [`MmapMut::make_read_only`] when a mapping has to switch.
     ///
     /// An empty mapping is converted without a syscall.
     ///
@@ -1056,7 +958,7 @@ impl RawMmap {
     ///
     /// ```
     /// # fn main() -> std::io::Result<()> {
-    /// let mut anon = mmap_io::raw::RawMmapMut::map_anon(4096)?;
+    /// let mut anon = mmap_lib::MmapMut::map_anon(4096)?;
     /// anon[0] = 1;
     /// let ro = anon.make_read_only()?;
     /// assert_eq!(ro[0], 1);
@@ -1066,9 +968,9 @@ impl RawMmap {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn make_mut(self) -> io::Result<RawMmapMut> {
-        let RawMmap { map } = self;
-        map.into_writable().map(|map| RawMmapMut { map })
+    pub fn make_mut(self) -> io::Result<MmapMut> {
+        let Mmap { map } = self;
+        map.into_writable().map(|map| MmapMut { map })
     }
 
     /// Advise the kernel about the expected access pattern for the
@@ -1082,18 +984,17 @@ impl RawMmap {
     ///
     /// ```
     /// use std::io::Write;
-    /// use mmap_io::MmapAdvice;
+    /// use mmap_lib::Advice;
     /// # fn main() -> std::io::Result<()> {
     /// let mut file = tempfile::tempfile()?;
     /// file.write_all(&[7u8; 8192])?;
     /// // SAFETY: the temporary file is private to this example.
-    /// let map = unsafe { mmap_io::raw::RawMmap::map(&file)? };
-    /// map.advise(MmapAdvice::Sequential)?;
+    /// let map = unsafe { mmap_lib::Mmap::map(&file)? };
+    /// map.advise(Advice::Sequential)?;
     /// # Ok(())
     /// # }
     /// ```
-    #[cfg(feature = "advise")]
-    pub fn advise(&self, advice: crate::advise::MmapAdvice) -> io::Result<()> {
+    pub fn advise(&self, advice: Advice) -> io::Result<()> {
         self.map.advise(advice, 0, self.map.len)
     }
 
@@ -1102,7 +1003,7 @@ impl RawMmap {
     ///
     /// The start is widened down to a page boundary, as `madvise`
     /// requires; the end is not widened past the window. On a mapping of
-    /// explicit huge pages ([`RawMmapOptions::huge`]) the hint applies to
+    /// explicit huge pages ([`MmapOptions::huge`]) the hint applies to
     /// every huge page the range touches. A zero-length range is a
     /// validated no-op.
     ///
@@ -1111,8 +1012,8 @@ impl RawMmap {
     ///   other hints are accepted and do nothing.
     ///
     /// `DontNeed` is refused with `InvalidInput` on private mappings
-    /// (a [`RawMmap`] made read-only from a copy-on-write or anonymous
-    /// [`RawMmapMut`]): on private memory it discards the pages, so the
+    /// (a [`Mmap`] made read-only from a copy-on-write or anonymous
+    /// [`MmapMut`]): on private memory it discards the pages, so the
     /// bytes behind live `&[u8]` borrows would change. On shared file
     /// mappings it only drops the page table entries and the bytes are
     /// read back unchanged.
@@ -1128,24 +1029,18 @@ impl RawMmap {
     ///
     /// ```
     /// use std::io::Write;
-    /// use mmap_io::MmapAdvice;
+    /// use mmap_lib::Advice;
     /// # fn main() -> std::io::Result<()> {
     /// let mut file = tempfile::tempfile()?;
     /// file.write_all(&[7u8; 8192])?;
     /// // SAFETY: the temporary file is private to this example.
-    /// let map = unsafe { mmap_io::raw::RawMmap::map(&file)? };
-    /// map.advise_range(MmapAdvice::WillNeed, 100, 5000)?;
-    /// assert!(map.advise_range(MmapAdvice::WillNeed, 8000, 500).is_err());
+    /// let map = unsafe { mmap_lib::Mmap::map(&file)? };
+    /// map.advise_range(Advice::WillNeed, 100, 5000)?;
+    /// assert!(map.advise_range(Advice::WillNeed, 8000, 500).is_err());
     /// # Ok(())
     /// # }
     /// ```
-    #[cfg(feature = "advise")]
-    pub fn advise_range(
-        &self,
-        advice: crate::advise::MmapAdvice,
-        offset: usize,
-        len: usize,
-    ) -> io::Result<()> {
+    pub fn advise_range(&self, advice: Advice, offset: usize, len: usize) -> io::Result<()> {
         self.map.advise(advice, offset, len)
     }
 
@@ -1167,14 +1062,13 @@ impl RawMmap {
     /// let mut file = tempfile::tempfile()?;
     /// file.write_all(&[1u8; 4096])?;
     /// // SAFETY: the temporary file is private to this example.
-    /// let map = unsafe { mmap_io::raw::RawMmap::map(&file)? };
+    /// let map = unsafe { mmap_lib::Mmap::map(&file)? };
     /// if map.lock().is_ok() {
     ///     map.unlock()?;
     /// }
     /// # Ok(())
     /// # }
     /// ```
-    #[cfg(feature = "locking")]
     pub fn lock(&self) -> io::Result<()> {
         self.map.lock(true)
     }
@@ -1194,18 +1088,17 @@ impl RawMmap {
     /// let mut file = tempfile::tempfile()?;
     /// file.write_all(&[1u8; 16])?;
     /// // SAFETY: the temporary file is private to this example.
-    /// let map = unsafe { mmap_io::raw::RawMmap::map(&file)? };
+    /// let map = unsafe { mmap_lib::Mmap::map(&file)? };
     /// map.unlock()?;
     /// # Ok(())
     /// # }
     /// ```
-    #[cfg(feature = "locking")]
     pub fn unlock(&self) -> io::Result<()> {
         self.map.lock(false)
     }
 }
 
-impl Deref for RawMmap {
+impl Deref for Mmap {
     type Target = [u8];
 
     #[inline]
@@ -1214,16 +1107,16 @@ impl Deref for RawMmap {
     }
 }
 
-impl AsRef<[u8]> for RawMmap {
+impl AsRef<[u8]> for Mmap {
     #[inline]
     fn as_ref(&self) -> &[u8] {
         self.map.as_slice()
     }
 }
 
-impl fmt::Debug for RawMmap {
+impl fmt::Debug for Mmap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RawMmap")
+        f.debug_struct("Mmap")
             .field("ptr", &self.as_ptr())
             .field("len", &self.len())
             .finish()
@@ -1234,13 +1127,13 @@ impl fmt::Debug for RawMmap {
 /// copy-on-write, or anonymous.
 ///
 /// Derefs to `[u8]` and `mut [u8]`. Created with
-/// [`RawMmapMut::map_mut`], [`RawMmapMut::map_anon`],
-/// [`RawMmapOptions::map_mut`], [`RawMmapOptions::map_copy`] or
-/// [`RawMmapOptions::map_anon`].
+/// [`MmapMut::map_mut`], [`MmapMut::map_anon`],
+/// [`MmapOptions::map_mut`], [`MmapOptions::map_copy`] or
+/// [`MmapOptions::map_anon`].
 ///
-/// `RawMmapMut` is `Send + Sync`. Mutable access requires `&mut self`,
+/// `MmapMut` is `Send + Sync`. Mutable access requires `&mut self`,
 /// so concurrent writers need external synchronisation (for example a
-/// lock around the value, as `MemoryMappedFile` does).
+/// lock around the value).
 ///
 /// # Example
 ///
@@ -1249,27 +1142,27 @@ impl fmt::Debug for RawMmap {
 /// let file = tempfile::tempfile()?;
 /// file.set_len(4)?;
 /// // SAFETY: the temporary file is private to this example.
-/// let mut map = unsafe { mmap_io::raw::RawMmapMut::map_mut(&file)? };
+/// let mut map = unsafe { mmap_lib::MmapMut::map_mut(&file)? };
 /// map.copy_from_slice(b"abcd");
 /// map.flush()?;
 /// # Ok(())
 /// # }
 /// ```
-pub struct RawMmapMut {
+pub struct MmapMut {
     map: Mapping,
 }
 
-impl RawMmapMut {
+impl MmapMut {
     /// Map the whole file read-write, shared with the file. Equivalent
-    /// to `RawMmapOptions::new().map_mut(file)`.
+    /// to `MmapOptions::new().map_mut(file)`.
     ///
     /// # Safety
     ///
-    /// See [`RawMmapOptions::map_mut`].
+    /// See [`MmapOptions::map_mut`].
     ///
     /// # Errors
     ///
-    /// See [`RawMmapOptions::map_mut`].
+    /// See [`MmapOptions::map_mut`].
     ///
     /// # Example
     ///
@@ -1278,34 +1171,34 @@ impl RawMmapMut {
     /// let file = tempfile::tempfile()?;
     /// file.set_len(1)?;
     /// // SAFETY: the temporary file is private to this example.
-    /// let mut map = unsafe { mmap_io::raw::RawMmapMut::map_mut(&file)? };
+    /// let mut map = unsafe { mmap_lib::MmapMut::map_mut(&file)? };
     /// map[0] = 0xAB;
     /// # Ok(())
     /// # }
     /// ```
     pub unsafe fn map_mut(file: &File) -> io::Result<Self> {
         // SAFETY: forwarded caller contract.
-        unsafe { RawMmapOptions::new().map_mut(file) }
+        unsafe { MmapOptions::new().map_mut(file) }
     }
 
     /// Create a private, zero-filled anonymous mapping of `len` bytes.
-    /// Equivalent to `RawMmapOptions::new().len(len).map_anon()`. A
+    /// Equivalent to `MmapOptions::new().len(len).map_anon()`. A
     /// length of zero returns an empty mapping without a syscall.
     ///
     /// # Errors
     ///
-    /// See [`RawMmapOptions::map_anon`].
+    /// See [`MmapOptions::map_anon`].
     ///
     /// # Example
     ///
     /// ```
-    /// let mut anon = mmap_io::raw::RawMmapMut::map_anon(64)?;
+    /// let mut anon = mmap_lib::MmapMut::map_anon(64)?;
     /// anon[63] = 1;
     /// assert_eq!(anon.len(), 64);
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn map_anon(len: usize) -> io::Result<Self> {
-        RawMmapOptions::new().len(len).map_anon()
+        MmapOptions::new().len(len).map_anon()
     }
 
     /// Length of the window in bytes.
@@ -1313,7 +1206,7 @@ impl RawMmapMut {
     /// # Example
     ///
     /// ```
-    /// let anon = mmap_io::raw::RawMmapMut::map_anon(10)?;
+    /// let anon = mmap_lib::MmapMut::map_anon(10)?;
     /// assert_eq!(anon.len(), 10);
     /// # Ok::<(), std::io::Error>(())
     /// ```
@@ -1328,7 +1221,7 @@ impl RawMmapMut {
     /// # Example
     ///
     /// ```
-    /// let anon = mmap_io::raw::RawMmapMut::map_anon(0)?;
+    /// let anon = mmap_lib::MmapMut::map_anon(0)?;
     /// assert!(anon.is_empty());
     /// # Ok::<(), std::io::Error>(())
     /// ```
@@ -1344,7 +1237,7 @@ impl RawMmapMut {
     /// # Example
     ///
     /// ```
-    /// let anon = mmap_io::raw::RawMmapMut::map_anon(8)?;
+    /// let anon = mmap_lib::MmapMut::map_anon(8)?;
     /// assert!(!anon.as_ptr().is_null());
     /// # Ok::<(), std::io::Error>(())
     /// ```
@@ -1361,7 +1254,7 @@ impl RawMmapMut {
     /// # Example
     ///
     /// ```
-    /// let mut anon = mmap_io::raw::RawMmapMut::map_anon(8)?;
+    /// let mut anon = mmap_lib::MmapMut::map_anon(8)?;
     /// let p = anon.as_mut_ptr();
     /// // SAFETY: the window is 8 bytes long and exclusively borrowed.
     /// unsafe { p.write(5) };
@@ -1385,9 +1278,8 @@ impl RawMmapMut {
     /// drive's own cache; use `F_FULLFSYNC` on the file for that).
     /// One exception on macOS: `msync` returns success when the pages
     /// could not be written because the volume is full. Only an `fsync`
-    /// on the file, for example `File::sync_all`, reports that;
-    /// [`MemoryMappedFile::flush`](crate::MemoryMappedFile::flush) does
-    /// it, this type does not keep the file.
+    /// on the file reports that: call [`file::fsync`] or
+    /// [`File::sync_all`] after this.
     /// File metadata such as the modification time may not be updated.
     ///
     /// Copy-on-write and anonymous mappings have nothing to write back;
@@ -1404,7 +1296,7 @@ impl RawMmapMut {
     /// let file = tempfile::tempfile()?;
     /// file.set_len(16)?;
     /// // SAFETY: the temporary file is private to this example.
-    /// let mut map = unsafe { mmap_io::raw::RawMmapMut::map_mut(&file)? };
+    /// let mut map = unsafe { mmap_lib::MmapMut::map_mut(&file)? };
     /// map[0] = 1;
     /// map.flush()?;
     /// # Ok(())
@@ -1419,8 +1311,8 @@ impl RawMmapMut {
     /// `FlushViewOfFile` on Windows). Not durable on return.
     ///
     /// On Linux `msync(MS_ASYNC)` does nothing: the kernel writes modified
-    /// pages back on its own schedule either way. The managed
-    /// `MemoryMappedFile::schedule_flush` does start write-back there.
+    /// pages back on its own schedule either way. [`file::start_writeback`]
+    /// does start it there.
     ///
     /// # Errors
     ///
@@ -1433,7 +1325,7 @@ impl RawMmapMut {
     /// let file = tempfile::tempfile()?;
     /// file.set_len(16)?;
     /// // SAFETY: the temporary file is private to this example.
-    /// let map = unsafe { mmap_io::raw::RawMmapMut::map_mut(&file)? };
+    /// let map = unsafe { mmap_lib::MmapMut::map_mut(&file)? };
     /// map.flush_async()?;
     /// # Ok(())
     /// # }
@@ -1462,7 +1354,7 @@ impl RawMmapMut {
     /// let file = tempfile::tempfile()?;
     /// file.set_len(10_000)?;
     /// // SAFETY: the temporary file is private to this example.
-    /// let mut map = unsafe { mmap_io::raw::RawMmapMut::map_mut(&file)? };
+    /// let mut map = unsafe { mmap_lib::MmapMut::map_mut(&file)? };
     /// map[5000] = 9;
     /// map.flush_range(5000, 1)?;
     /// assert!(map.flush_range(9_999, 2).is_err());
@@ -1487,7 +1379,7 @@ impl RawMmapMut {
     /// let file = tempfile::tempfile()?;
     /// file.set_len(64)?;
     /// // SAFETY: the temporary file is private to this example.
-    /// let map = unsafe { mmap_io::raw::RawMmapMut::map_mut(&file)? };
+    /// let map = unsafe { mmap_lib::MmapMut::map_mut(&file)? };
     /// map.flush_async_range(8, 8)?;
     /// # Ok(())
     /// # }
@@ -1497,10 +1389,10 @@ impl RawMmapMut {
     }
 }
 
-impl RawMmapMut {
+impl MmapMut {
     /// Remove write access, consuming the mapping (`mprotect(PROT_READ)`
     /// on Unix, `VirtualProtect(PAGE_READONLY)` on Windows). The result
-    /// can be made writable again with [`RawMmap::make_mut`], which
+    /// can be made writable again with [`Mmap::make_mut`], which
     /// restores the original access (shared, copy-on-write, or
     /// anonymous).
     ///
@@ -1517,16 +1409,16 @@ impl RawMmapMut {
     ///
     /// ```
     /// # fn main() -> std::io::Result<()> {
-    /// let mut anon = mmap_io::raw::RawMmapMut::map_anon(16)?;
+    /// let mut anon = mmap_lib::MmapMut::map_anon(16)?;
     /// anon[..3].copy_from_slice(b"abc");
     /// let ro = anon.make_read_only()?;
     /// assert_eq!(&ro[..3], b"abc");
     /// # Ok(())
     /// # }
     /// ```
-    pub fn make_read_only(self) -> io::Result<RawMmap> {
-        let RawMmapMut { map } = self;
-        map.protect(Protection::ReadOnly).map(|map| RawMmap { map })
+    pub fn make_read_only(self) -> io::Result<Mmap> {
+        let MmapMut { map } = self;
+        map.protect(Protection::ReadOnly).map(|map| Mmap { map })
     }
 
     /// Advise the kernel about the expected access pattern for the
@@ -1539,27 +1431,26 @@ impl RawMmapMut {
     /// # Example
     ///
     /// ```
-    /// use mmap_io::MmapAdvice;
-    /// let anon = mmap_io::raw::RawMmapMut::map_anon(8192)?;
-    /// anon.advise(MmapAdvice::Random)?;
+    /// use mmap_lib::Advice;
+    /// let anon = mmap_lib::MmapMut::map_anon(8192)?;
+    /// anon.advise(Advice::Random)?;
     /// // DontNeed would discard private pages; it is refused.
-    /// assert!(anon.advise(MmapAdvice::DontNeed).is_err());
+    /// assert!(anon.advise(Advice::DontNeed).is_err());
     /// # Ok::<(), std::io::Error>(())
     /// ```
-    #[cfg(feature = "advise")]
-    pub fn advise(&self, advice: crate::advise::MmapAdvice) -> io::Result<()> {
+    pub fn advise(&self, advice: Advice) -> io::Result<()> {
         self.map.advise(advice, 0, self.map.len)
     }
 
     /// Advise the kernel about the expected access pattern for
     /// `[offset, offset + len)` of the window. Same validation and
-    /// platform behavior as [`RawMmap::advise_range`].
+    /// platform behavior as [`Mmap::advise_range`].
     ///
     /// `DontNeed` is refused with `InvalidInput` on copy-on-write
-    /// ([`RawMmapOptions::map_copy`]) and anonymous mappings, where it
+    /// ([`MmapOptions::map_copy`]) and anonymous mappings, where it
     /// would discard private writes and change bytes that `&self`
     /// borrows may be reading. It is allowed on shared file mappings
-    /// ([`RawMmapOptions::map_mut`]), where dirty data stays in the page
+    /// ([`MmapOptions::map_mut`]), where dirty data stays in the page
     /// cache and the bytes do not change.
     ///
     /// # Errors
@@ -1571,24 +1462,18 @@ impl RawMmapMut {
     /// # Example
     ///
     /// ```
-    /// use mmap_io::MmapAdvice;
-    /// let anon = mmap_io::raw::RawMmapMut::map_anon(3 * 4096)?;
-    /// anon.advise_range(MmapAdvice::WillNeed, 4097, 100)?;
-    /// assert!(anon.advise_range(MmapAdvice::WillNeed, 3 * 4096, 1).is_err());
+    /// use mmap_lib::Advice;
+    /// let anon = mmap_lib::MmapMut::map_anon(3 * 4096)?;
+    /// anon.advise_range(Advice::WillNeed, 4097, 100)?;
+    /// assert!(anon.advise_range(Advice::WillNeed, 3 * 4096, 1).is_err());
     /// # Ok::<(), std::io::Error>(())
     /// ```
-    #[cfg(feature = "advise")]
-    pub fn advise_range(
-        &self,
-        advice: crate::advise::MmapAdvice,
-        offset: usize,
-        len: usize,
-    ) -> io::Result<()> {
+    pub fn advise_range(&self, advice: Advice, offset: usize, len: usize) -> io::Result<()> {
         self.map.advise(advice, offset, len)
     }
 
     /// Lock the pages of the window in RAM. Same behavior as
-    /// [`RawMmap::lock`].
+    /// [`Mmap::lock`].
     ///
     /// # Errors
     ///
@@ -1597,13 +1482,12 @@ impl RawMmapMut {
     /// # Example
     ///
     /// ```
-    /// let anon = mmap_io::raw::RawMmapMut::map_anon(4096)?;
+    /// let anon = mmap_lib::MmapMut::map_anon(4096)?;
     /// if anon.lock().is_ok() {
     ///     anon.unlock()?;
     /// }
     /// # Ok::<(), std::io::Error>(())
     /// ```
-    #[cfg(feature = "locking")]
     pub fn lock(&self) -> io::Result<()> {
         self.map.lock(true)
     }
@@ -1618,17 +1502,16 @@ impl RawMmapMut {
     /// # Example
     ///
     /// ```
-    /// let anon = mmap_io::raw::RawMmapMut::map_anon(4096)?;
+    /// let anon = mmap_lib::MmapMut::map_anon(4096)?;
     /// anon.unlock()?;
     /// # Ok::<(), std::io::Error>(())
     /// ```
-    #[cfg(feature = "locking")]
     pub fn unlock(&self) -> io::Result<()> {
         self.map.lock(false)
     }
 }
 
-impl Deref for RawMmapMut {
+impl Deref for MmapMut {
     type Target = [u8];
 
     #[inline]
@@ -1637,30 +1520,30 @@ impl Deref for RawMmapMut {
     }
 }
 
-impl DerefMut for RawMmapMut {
+impl DerefMut for MmapMut {
     #[inline]
     fn deref_mut(&mut self) -> &mut [u8] {
         self.map.as_mut_slice()
     }
 }
 
-impl AsRef<[u8]> for RawMmapMut {
+impl AsRef<[u8]> for MmapMut {
     #[inline]
     fn as_ref(&self) -> &[u8] {
         self.map.as_slice()
     }
 }
 
-impl AsMut<[u8]> for RawMmapMut {
+impl AsMut<[u8]> for MmapMut {
     #[inline]
     fn as_mut(&mut self) -> &mut [u8] {
         self.map.as_mut_slice()
     }
 }
 
-impl fmt::Debug for RawMmapMut {
+impl fmt::Debug for MmapMut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RawMmapMut")
+        f.debug_struct("MmapMut")
             .field("ptr", &self.as_ptr())
             .field("len", &self.len())
             .finish()

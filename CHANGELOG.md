@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The platform layer is a crate of its own, `mmap-lib`.** `mmap_io::raw` is a re-export of it and works as before, with two differences: `advise`, `lock` and `unlock` of the raw types no longer need the features `advise` and `locking`, and `{:?}` prints the types under their new names, `Mmap` and `MmapMut`.
+
 ## [1.5.0] - 2026-12-31
 
 Minor release: one new method. Nothing else changed in the library.

@@ -1,4 +1,4 @@
-//! Property tests for `mmap_io::raw` over `(file_len, offset, len)`:
+//! Property tests for `mmap_lib` over `(file_len, offset, len)`:
 //! in-bounds windows map and match the file byte for byte; anything
 //! out of bounds (including overflowing and `u64::MAX` values) returns
 //! `InvalidInput`. Nothing may panic.
@@ -9,7 +9,8 @@
 use std::fs::File;
 use std::io::{self, Write};
 
-use mmap_io::raw::{offset_granularity, RawMmapOptions};
+use mmap_lib::mem::offset_granularity;
+use mmap_lib::MmapOptions;
 use proptest::prelude::*;
 
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
@@ -86,7 +87,7 @@ proptest! {
     fn map_matches_file_or_errors((file_len, offset, len, mode) in case_strategy()) {
         let data = pattern(file_len, 0x5A);
         let file = temp_rw(&data);
-        let mut o = RawMmapOptions::new();
+        let mut o = MmapOptions::new();
         o.offset(offset);
         if let Some(l) = len {
             o.len(l);
@@ -117,7 +118,7 @@ proptest! {
         let data = pattern(size, 1);
         let file = temp_rw(&data);
         // SAFETY: private temporary file.
-        let mut m = unsafe { RawMmapOptions::new().offset(window_off).map_mut(&file) }
+        let mut m = unsafe { MmapOptions::new().offset(window_off).map_mut(&file) }
             .expect("map_mut");
         let wlen = m.len();
         let mut expect = data.clone();

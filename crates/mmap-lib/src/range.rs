@@ -1,4 +1,4 @@
-//! Checked offset and length arithmetic for the raw mapping layer.
+//! Checked offset and length arithmetic for this crate.
 //!
 //! Every function here is pure: no syscalls, no pointers, no `unsafe`.
 //! The platform backends only ever see values that went through these
@@ -20,7 +20,7 @@ use std::io;
 ///
 /// The OS requires the file offset of a mapping to be a multiple of
 /// its offset granularity (page size on Unix, allocation granularity
-/// on Windows). The raw layer maps from `aligned_offset`, which is the
+/// on Windows). This crate maps from `aligned_offset`, which is the
 /// caller's offset rounded down, and hides the first `delta` bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Layout {
@@ -36,7 +36,7 @@ pub(crate) struct Layout {
     pub(crate) map_len: usize,
 }
 
-/// Largest mapping length the raw layer accepts on this target.
+/// Largest mapping length this crate accepts on this target.
 ///
 /// `slice::from_raw_parts` requires the total size to be at most
 /// `isize::MAX` bytes, which matters on 32-bit targets where a 3 GiB
@@ -201,7 +201,7 @@ pub(crate) fn flush_span(
 /// `unit` must be a power of two and `os_len`, the length of the OS
 /// mapping, a multiple of it; `start + count <= os_len`. The result then
 /// contains the span and stays inside the mapping.
-#[cfg(any(all(feature = "advise", unix), test))]
+#[cfg(any(unix, test))]
 pub(crate) fn widen(start: usize, count: usize, unit: usize, os_len: usize) -> (usize, usize) {
     debug_assert!(unit.is_power_of_two() && os_len % unit == 0);
     let first = start & !(unit - 1);

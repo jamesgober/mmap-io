@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/mmap-io-commit"]
+members = ["crates/mmap-io-commit", "crates/mmap-lib"]
 
 [package]
 name = "mmap-io"
@@ -32,6 +32,8 @@ authors = [
 
 
 [dependencies]
+# The system calls that create, flush and release mappings.
+mmap-lib = { version = "0.1", path = "crates/mmap-lib" }
 # Runtime-agnostic spawn-blocking for the `async` feature. Was
 # `tokio` through 0.9.10; switched to `blocking` in 0.9.11 so the
 # async surface works on every executor (tokio, smol, async-std)

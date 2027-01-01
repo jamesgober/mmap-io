@@ -414,12 +414,12 @@ fn flush_rw_inner(
         started.and_then(|()| inner.file.sync_data())
     };
     // `msync` hides a full volume; `fsync`, which needs no guard, does
-    // not (see `raw::fsync`).
+    // not (see `mmap_lib::file::fsync`).
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     let result = {
         let written = guard.flush();
         drop(guard);
-        written.and_then(|()| crate::raw::fsync(&inner.file))
+        written.and_then(|()| mmap_lib::file::fsync(&inner.file))
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", windows)))]
     let result = guard.flush();
@@ -503,9 +503,9 @@ fn map_ro_inner(path: PathBuf, file: File, len: u64, claim: Claim) -> Result<Inn
     // was read with the claim; nothing this crate controls can have
     // shortened the file since, and outside truncation is excluded by the
     // same contract, so it is no larger than the file's current length,
-    // as `map_with_file_len` requires.
+    // as `assume_file_len` requires.
     // Contract: `crate::raw::RawMmapOptions::map` (see `docs/SAFETY.md`, raw mapping layer).
-    let mmap = unsafe { RawMmapOptions::new().map_with_file_len(&file, len)? };
+    let mmap = unsafe { RawMmapOptions::new().assume_file_len(len).map(&file)? };
     Ok(Inner::new(
         path,
         file,
@@ -1640,7 +1640,7 @@ impl MemoryMappedFile {
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 let result = {
                     drop(guard);
-                    result.and_then(|()| crate::raw::fsync(&self.inner.file))
+                    result.and_then(|()| mmap_lib::file::fsync(&self.inner.file))
                 };
                 result.map_err(|e| self.inner.record_flush_error(e.to_string()))
             }
@@ -1769,7 +1769,7 @@ impl MemoryMappedFile {
             // offsets are file offsets. `map` is unused: the request
             // goes to the file, whose page cache the mapping shares.
             let _ = map;
-            crate::raw::start_writeback(&self.inner.file, start as u64, count as u64)
+            mmap_lib::file::start_writeback(&self.inner.file, start as u64, count as u64)
         };
         #[cfg(not(target_os = "linux"))]
         let result = map.flush_async_range(start, count);
@@ -2605,14 +2605,15 @@ fn map_file_rw(file: &File, len: usize, file_len: u64, huge: bool) -> Result<Raw
     // `docs/SAFETY.md`). Callers pass a `file_len` no larger than the
     // file's current length (the size they just gave it, or the length
     // read with their claim, which nothing this crate controls can have
-    // shortened since), as `map_mut_with_file_len` requires; the raw
+    // shortened since), as `assume_file_len` requires; the raw
     // layer still checks `len <= file_len`, so every mapped page is
     // backed by the file.
     // Contract: `crate::raw::RawMmapOptions::map_mut` (see `docs/SAFETY.md`, raw mapping layer).
     let map = unsafe {
         RawMmapOptions::new()
             .len(len)
-            .map_mut_with_file_len(file, file_len)?
+            .assume_file_len(file_len)
+            .map_mut(file)?
     };
     #[cfg(feature = "hugepages")]
     if huge {
@@ -2658,7 +2659,7 @@ fn cow_inner(path: PathBuf, file: File, len: u64, writable: bool, claim: Claim) 
         // the file.
         // Contract: `crate::raw::RawMmapOptions::map_copy` (see `docs/SAFETY.md`, raw mapping layer).
         MapVariant::Cow(MapLock::new(unsafe {
-            opts.map_copy_with_file_len(&file, len)?
+            opts.assume_file_len(len).map_copy(&file)?
         }))
     } else {
         // SAFETY: same contract and justification as `map_ro_inner`. The
@@ -2668,7 +2669,7 @@ fn cow_inner(path: PathBuf, file: File, len: u64, writable: bool, claim: Claim) 
         // larger than the file's current length (see `map_ro_inner`), so
         // the window lies inside the file.
         // Contract: `crate::raw::RawMmapOptions::map` (see `docs/SAFETY.md`, raw mapping layer).
-        MapVariant::Ro(unsafe { opts.map_with_file_len(&file, len)? })
+        MapVariant::Ro(unsafe { opts.assume_file_len(len).map(&file)? })
     };
     // Nothing to flush: the file is never written through the mapping.
     Ok(Inner::new(

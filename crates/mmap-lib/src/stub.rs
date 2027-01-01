@@ -84,6 +84,11 @@ pub(crate) unsafe fn flush(
     Err(unsupported())
 }
 
+/// Always fails with `Unsupported`.
+pub(crate) fn fsync(_file: &File) -> io::Result<()> {
+    Err(unsupported())
+}
+
 /// Never reached: no non-empty mapping exists on this target.
 ///
 /// # Safety
@@ -98,11 +103,10 @@ pub(crate) unsafe fn protect(_base: *mut u8, _os_len: usize, _prot: Protection) 
 /// # Safety
 ///
 /// Trivially safe; `unsafe` only to match the other backends.
-#[cfg(feature = "advise")]
 pub(crate) unsafe fn advise(
     _addr: *mut u8,
     _count: usize,
-    _advice: crate::advise::MmapAdvice,
+    _advice: crate::Advice,
 ) -> io::Result<()> {
     Err(unsupported())
 }
@@ -112,7 +116,6 @@ pub(crate) unsafe fn advise(
 /// # Safety
 ///
 /// Trivially safe; `unsafe` only to match the other backends.
-#[cfg(feature = "locking")]
 pub(crate) unsafe fn lock(_addr: *mut u8, _count: usize, _lock: bool) -> io::Result<()> {
     Err(unsupported())
 }

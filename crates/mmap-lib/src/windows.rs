@@ -1,11 +1,9 @@
-//! Windows backend for [`crate::raw`]: `CreateFileMappingW`,
+//! Windows backend for this crate: `CreateFileMappingW`,
 //! `MapViewOfFile`, `FlushViewOfFile`, `UnmapViewOfFile`.
 //!
 //! The crate does not depend on `windows-sys`; the handful of
-//! kernel32 entry points used here are declared by hand, following
-//! the existing pattern in `src/utils.rs`, `src/lock.rs` and
-//! `src/advise.rs`. kernel32 is always linked by `std` on Windows, so
-//! no `#[link]` attribute is needed.
+//! kernel32 entry points used here are declared by hand. `std` always links
+//! kernel32 on Windows, so no `#[link]` attribute is needed.
 //!
 //! References (MSDN):
 //! - CreateFileMappingW: <https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-createfilemappingw>
@@ -376,6 +374,11 @@ pub(crate) unsafe fn flush(
     }
 }
 
+/// `FlushFileBuffers`, which is what `File::sync_all` calls here.
+pub(crate) fn fsync(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
 /// Change the protection of a whole view.
 ///
 /// # Safety
@@ -417,12 +420,7 @@ pub(crate) unsafe fn protect(base: *mut u8, os_len: usize, prot: Protection) -> 
 ///
 /// `[addr, addr + count)` must lie inside a live view created by this
 /// module, with `count > 0`.
-#[cfg(feature = "advise")]
-pub(crate) unsafe fn advise(
-    addr: *mut u8,
-    count: usize,
-    advice: crate::advise::MmapAdvice,
-) -> io::Result<()> {
+pub(crate) unsafe fn advise(addr: *mut u8, count: usize, advice: crate::Advice) -> io::Result<()> {
     #[repr(C)]
     struct MemoryRangeEntry {
         virtual_address: *mut c_void,
@@ -437,7 +435,7 @@ pub(crate) unsafe fn advise(
         ) -> Bool;
         fn GetCurrentProcess() -> Handle;
     }
-    if advice != crate::advise::MmapAdvice::WillNeed {
+    if advice != crate::Advice::WillNeed {
         return Ok(());
     }
     let entry = MemoryRangeEntry {
@@ -469,7 +467,6 @@ pub(crate) unsafe fn advise(
 ///
 /// `[addr, addr + count)` must lie inside a live view created by this
 /// module, with `count > 0`.
-#[cfg(feature = "locking")]
 pub(crate) unsafe fn lock(addr: *mut u8, count: usize, lock: bool) -> io::Result<()> {
     extern "system" {
         fn VirtualLock(address: *const c_void, size: usize) -> Bool;

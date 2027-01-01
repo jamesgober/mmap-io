@@ -129,6 +129,7 @@ jobs:
             row "$f" --no-default-features --features "$f"
           done
           row mmap-io-commit -p mmap-io-commit
+          row mmap-lib -p mmap-lib
           if [ -n "$failed" ]; then
             echo "::error::failed rows:$failed"
             exit 1
@@ -144,6 +145,7 @@ jobs:
           cargo +1.75 build --lib --locked
           cargo +1.75 build --lib --all-features --locked
           cargo +1.75 build -p mmap-io-commit --lib --locked
+          cargo +1.75 build -p mmap-lib --lib --locked
 
   # Benches must keep compiling; running them is bench-regression.yml's
   # job (on one machine, against a same-runner baseline).

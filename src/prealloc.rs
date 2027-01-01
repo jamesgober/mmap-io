@@ -48,7 +48,7 @@ pub(crate) const RESERVE_BEFORE_SET_LEN: bool = cfg!(any(target_os = "macos", ta
 pub(crate) fn reserve(file: &File, offset: u64, len: u64) -> io::Result<bool> {
     use std::os::unix::io::AsRawFd;
 
-    // Same split as the mmap entry points in `raw::unix`: 32-bit glibc
+    // Same split as the mmap entry points in `mmap-lib`: 32-bit glibc
     // and bionic only take a 64-bit offset through the `*64` symbol.
     #[cfg(not(any(target_os = "android", all(target_os = "linux", target_env = "gnu"))))]
     use libc::{fallocate as sys_fallocate, off_t as SysOff};
