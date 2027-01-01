@@ -34,8 +34,7 @@ concurrency:
 
 jobs:
   # Miri cannot execute mmap and friends, so every FFI test carries
-  # cfg_attr(miri, ignore). What runs: tests/pure_logic.rs, the raw
-  # range arithmetic, the flusher lifecycle tests, and a few helpers.
+  # cfg_attr(miri, ignore). What runs: tests/pure_logic.rs, the flusher lifecycle tests, and a few helpers.
   # Doctests map real files and are skipped (`--lib --tests`).
   miri:
     name: Miri
@@ -292,7 +291,6 @@ jobs:
         run: >-
           cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --all-features
           --test concurrency_stress
-          --test raw_concurrency
           --test soundness_regressions
           --test atomic_view_resize_safety
           --test atomic_plain_exclusion
@@ -353,5 +351,7 @@ jobs:
           --test proptest_bounds
           --test proptest_flush
           --test proptest_atomic
-          --test raw_proptest
           --test pure_logic
+
+      - name: Deep property tests, mmap-lib
+        run: cargo test --release -p mmap-lib --test ranges_proptest

@@ -1,0 +1,142 @@
+name: mmap-lib
+
+on:
+  push:
+    branches: [main, next]
+  pull_request:
+    branches: [main, next]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lib-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # macOS runs in ci.yml, in the one job that uses a Mac.
+  test:
+    name: lib test (${{ matrix.os }}, ${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: windows-latest
+            target: i686-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust (stable, ${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Test
+        run: cargo test -p mmap-lib --target ${{ matrix.target }}
+
+      - name: Install Rust 1.75
+        uses: dtolnay/rust-toolchain@1.75.0
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build the library on 1.75
+        run: cargo +1.75.0 build -p mmap-lib --lib --locked --target ${{ matrix.target }}
+
+  # Targets without a test machine: the library must at least compile. The
+  # last one has no memory mapping and uses the backend that says so.
+  check:
+    name: lib compiles elsewhere
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-unknown-linux-gnu, aarch64-linux-android, x86_64-unknown-freebsd, aarch64-apple-ios, wasm32-unknown-unknown
+
+      - name: Check
+        run: >-
+          cargo check -p mmap-lib
+          --target i686-unknown-linux-gnu
+          --target aarch64-linux-android
+          --target x86_64-unknown-freebsd
+          --target aarch64-apple-ios
+          --target wasm32-unknown-unknown
+
+      # One dependency on Unix, none on Windows. Nothing may sneak in.
+      - name: Dependencies
+        run: |
+          set -eu
+          deps() { cargo tree -p mmap-lib -e normal --prefix none --target "$1" | tail -n +2 | cut -d' ' -f1; }
+          test "$(deps x86_64-unknown-linux-gnu)" = libc
+          test "$(deps aarch64-apple-darwin)" = libc
+          test -z "$(deps x86_64-pc-windows-msvc)"
+
+  # Miri cannot map files. What runs is the arithmetic in src/range.rs.
+  miri:
+    name: lib Miri
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust (nightly + miri)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+
+      - name: Miri
+        run: |
+          cargo miri setup
+          cargo miri test -p mmap-lib --lib
+
+  tsan:
+    name: lib ThreadSanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: -Zsanitizer=thread
+      TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust (nightly + rust-src)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Concurrency tests
+        run: >-
+          cargo test -p mmap-lib -Zbuild-std --target x86_64-unknown-linux-gnu
+          --test concurrency
+
+  asan:
+    name: lib AddressSanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: -Zsanitizer=address
+      ASAN_OPTIONS: detect_leaks=1
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust (nightly + rust-src)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Unit and integration tests
+        run: >-
+          cargo test -p mmap-lib -Zbuild-std --target x86_64-unknown-linux-gnu
+          --lib --tests

@@ -75,13 +75,21 @@ impl MemoryMappedFile {
         // In bounds; `wrapping_add` avoids `unsafe` and forms no
         // reference to the bytes.
         let addr = map.base_ptr().wrapping_add(aligned_start).cast_mut();
-        // SAFETY: `lock_span` requires a page-aligned, non-empty range
+        let count = end - aligned_start;
+        // SAFETY: `mem::lock` and `mem::unlock` require a page-aligned, non-empty range
         // inside a live raw-layer mapping: the managed mapping base is
         // page aligned and `aligned_start` is a page multiple,
         // `end - aligned_start >= len > 0`, `end <= map.len()`, and `map`
         // keeps the mapping alive until this returns. `mlock` /
         // `VirtualLock` do not read or write the bytes.
-        unsafe { crate::raw::lock_span(addr, end - aligned_start, lock) }.map_err(LockError::Os)
+        unsafe {
+            if lock {
+                mmap_lib::mem::lock(addr, count)
+            } else {
+                mmap_lib::mem::unlock(addr, count)
+            }
+        }
+        .map_err(LockError::Os)
     }
 
     /// Lock all pages of the memory-mapped file.

@@ -1,4 +1,4 @@
-//! Unix backend for [`crate::raw`]: `mmap(2)`, `msync(2)`, `munmap(2)`,
+//! Unix backend for this crate: `mmap(2)`, `msync(2)`, `munmap(2)`,
 //! `mprotect(2)`, and the optional `madvise(2)` / `mlock(2)` calls.
 //!
 //! References:
@@ -42,7 +42,7 @@ pub(crate) enum Backing {
     /// size. Nothing to flush, as for `Private`; the kernel cannot give
     /// parts of one huge page different hints.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    Huge(#[cfg_attr(not(feature = "advise"), allow(dead_code))] usize),
+    Huge(usize),
     /// `MAP_SHARED` with write access: flush calls `msync`.
     Shared,
 }
@@ -50,7 +50,6 @@ pub(crate) enum Backing {
 impl Backing {
     /// Smallest block, in bytes, that a hint can apply to, if it is
     /// larger than a page.
-    #[cfg(feature = "advise")]
     pub(crate) fn hint_unit(&self) -> Option<usize> {
         match self {
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -336,17 +335,14 @@ pub(crate) unsafe fn flush(
     }
 }
 
-/// `fsync(2)` on a file whose mapping was just flushed.
+/// `fsync(2)`.
 ///
 /// On macOS `msync(MS_SYNC)` returns 0 even if the pages could not be
 /// written because the volume is full; `fsync` on the file reports it.
-/// This is the plain `fsync`, as strong as `msync`: `File::sync_data`
+/// This is the plain `fsync`, there as strong as `msync`: `File::sync_data`
 /// and `File::sync_all` issue `F_FULLFSYNC` there, which also empties
 /// the drive's write cache and is much slower.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-pub(crate) fn fsync(file: &std::fs::File) -> io::Result<()> {
-    use std::os::unix::io::AsRawFd;
-
+pub(crate) fn fsync(file: &File) -> io::Result<()> {
     loop {
         // SAFETY: `fsync` takes a file descriptor and touches no caller
         // memory. `file` owns the descriptor and is borrowed for the
@@ -400,19 +396,14 @@ pub(crate) unsafe fn protect(base: *mut u8, os_len: usize, prot: Protection) -> 
 /// caller must not pass `DontNeed` for a private (copy-on-write or
 /// anonymous) mapping, since that discards the private pages under any
 /// live reference.
-#[cfg(feature = "advise")]
-pub(crate) unsafe fn advise(
-    addr: *mut u8,
-    count: usize,
-    advice: crate::advise::MmapAdvice,
-) -> io::Result<()> {
-    use crate::advise::MmapAdvice;
+pub(crate) unsafe fn advise(addr: *mut u8, count: usize, advice: crate::Advice) -> io::Result<()> {
+    use crate::Advice;
     let flag = match advice {
-        MmapAdvice::Normal => libc::MADV_NORMAL,
-        MmapAdvice::Random => libc::MADV_RANDOM,
-        MmapAdvice::Sequential => libc::MADV_SEQUENTIAL,
-        MmapAdvice::WillNeed => libc::MADV_WILLNEED,
-        MmapAdvice::DontNeed => libc::MADV_DONTNEED,
+        Advice::Normal => libc::MADV_NORMAL,
+        Advice::Random => libc::MADV_RANDOM,
+        Advice::Sequential => libc::MADV_SEQUENTIAL,
+        Advice::WillNeed => libc::MADV_WILLNEED,
+        Advice::DontNeed => libc::MADV_DONTNEED,
     };
     // SAFETY: the caller guarantees a page-aligned, non-empty range
     // inside a live mapping, which is `madvise`'s contract (EINVAL /
@@ -435,7 +426,6 @@ pub(crate) unsafe fn advise(
 ///
 /// `addr` must be page aligned and `[addr, addr + count)` must lie
 /// inside a live mapping created by this module, with `count > 0`.
-#[cfg(feature = "locking")]
 pub(crate) unsafe fn lock(addr: *mut u8, count: usize, lock: bool) -> io::Result<()> {
     let addr = addr.cast::<libc::c_void>().cast_const();
     // SAFETY: page-aligned, non-empty range inside a live mapping

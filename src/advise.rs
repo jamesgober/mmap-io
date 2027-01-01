@@ -5,19 +5,7 @@ use crate::mmap::{MapVariant, MemoryMappedFile};
 use crate::utils::{page_size, slice_range};
 
 /// Memory access pattern advice for the OS.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MmapAdvice {
-    /// Normal access pattern (default).
-    Normal,
-    /// Random access pattern.
-    Random,
-    /// Sequential access pattern.
-    Sequential,
-    /// Will need this range soon.
-    WillNeed,
-    /// Won't need this range soon.
-    DontNeed,
-}
+pub use mmap_lib::Advice as MmapAdvice;
 
 impl MemoryMappedFile {
     /// Advise the OS about expected access patterns for a memory range.
@@ -108,14 +96,14 @@ fn advise_mapped(
     // In bounds (`aligned_start <= start < total`); `wrapping_add` keeps
     // this free of `unsafe`, and no reference to the bytes is formed.
     let addr = base.wrapping_add(aligned_start).cast_mut();
-    // SAFETY: `advise_span` requires a page-aligned, non-empty range
+    // SAFETY: `mem::advise` requires a page-aligned, non-empty range
     // inside a live mapping created by the raw layer: `aligned_start`
     // is a page multiple of a page-aligned base, `end - aligned_start
     // >= end - start = len > 0`, and `end <= total`. The caller's guard
     // keeps the mapping alive until this returns. `DontNeed` on private
     // memory only reaches here under the write guard (see `advise`),
     // so no reference into the range is alive.
-    unsafe { crate::raw::advise_span(addr, end - aligned_start, advice) }.map_err(|e| {
+    unsafe { mmap_lib::mem::advise(addr, end - aligned_start, advice) }.map_err(|e| {
         let call = if cfg!(windows) {
             "PrefetchVirtualMemory"
         } else {

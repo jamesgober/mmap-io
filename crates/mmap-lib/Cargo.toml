@@ -1,0 +1,21 @@
+[package]
+name = "mmap-lib"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+description = "Thin memory-mapping layer over the operating system: files and anonymous memory, checked ranges, durable flush. One dependency on Unix, none on Windows."
+keywords = ["mmap", "memory-map", "mapping", "file", "io"]
+categories = ["os", "filesystem", "memory-management"]
+homepage = "https://github.com/jamesgober/mmap-io"
+repository = "https://github.com/jamesgober/mmap-io"
+documentation = "https://docs.rs/mmap-lib"
+authors = ["James Gober <me@jamesgober.com>"]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+proptest = { version = "1.5", default-features = false, features = ["std", "bit-set", "fork", "timeout"] }

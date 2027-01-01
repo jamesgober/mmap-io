@@ -2260,6 +2260,10 @@ bookkeeping, and depends on nothing but `libc` (Unix). Its shape
 follows `memmap2` (`RawMmap` ~ `Mmap`, `RawMmapMut` ~ `MmapMut`,
 `RawMmapOptions` ~ `MmapOptions`).
 
+Since 2.0 these types come from the crate
+[`mmap-lib`](../crates/mmap-lib/README.md), where they have the `memmap2`
+names. A crate that needs only bare mappings can depend on it alone.
+
 ### When to use raw
 
 | Need | Use |
@@ -2287,6 +2291,7 @@ impl RawMmapOptions {
     pub fn len(&mut self, len: usize) -> &mut Self;
     pub fn populate(&mut self) -> &mut Self; // 1.1.0
     pub fn huge(&mut self) -> &mut Self;     // 1.1.0
+    pub unsafe fn assume_file_len(&mut self, len: u64) -> &mut Self; // 2.0
     pub unsafe fn map(&self, file: &File) -> io::Result<RawMmap>;
     pub unsafe fn map_mut(&self, file: &File) -> io::Result<RawMmapMut>;
     pub unsafe fn map_copy(&self, file: &File) -> io::Result<RawMmapMut>;
@@ -2452,7 +2457,7 @@ anonymous mappings stay private. A mapping created read-only with
 be durable. On error the mapping is released. Empty mappings convert
 without a syscall.
 
-**`advise` / `advise_range`** reuse `MmapAdvice` (feature `advise`).
+**`advise` / `advise_range`** reuse `MmapAdvice`.
 The range is validated (`offset <= len`, `len <= self.len() - offset`)
 before any syscall and its start is widened down to a page boundary.
 Unix calls `madvise`; Windows calls `PrefetchVirtualMemory` for
@@ -2464,7 +2469,7 @@ mappings it is allowed; the kernel drops page table entries and the
 bytes read back unchanged from the page cache.
 
 **`lock` / `unlock`** pin or unpin the whole window (`mlock` /
-`munlock`, `VirtualLock` / `VirtualUnlock`; feature `locking`).
+`munlock`, `VirtualLock` / `VirtualUnlock`).
 Locking usually needs privileges or a raised `RLIMIT_MEMLOCK`.
 Unlocking pages that are not locked succeeds on every platform.
 

@@ -1,4 +1,4 @@
-//! Leak check for `mmap_io::raw`: thousands of map / drop cycles must
+//! Leak check for `mmap_lib`: thousands of map / drop cycles must
 //! not grow the number of OS mappings or (on Windows) kernel handles.
 //!
 //! This file holds a single test so no other test in the same process
@@ -16,7 +16,7 @@
 
 use std::fs::OpenOptions;
 
-use mmap_io::raw::{RawMmap, RawMmapMut, RawMmapOptions};
+use mmap_lib::{Mmap, MmapMut, MmapOptions};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn mapping_count() -> Option<usize> {
@@ -109,25 +109,23 @@ fn mapping_count() -> Option<usize> {
 fn churn(file: &std::fs::File, rounds: usize) {
     for i in 0..rounds {
         // SAFETY: private temporary file.
-        let ro = unsafe { RawMmap::map(file) }.expect("ro");
+        let ro = unsafe { Mmap::map(file) }.expect("ro");
         assert_eq!(ro.len(), 3 * 65_536 + 1);
         drop(ro);
         // SAFETY: private temporary file.
-        let mut rw =
-            unsafe { RawMmapOptions::new().offset(1 + i as u64).map_mut(file) }.expect("rw");
+        let mut rw = unsafe { MmapOptions::new().offset(1 + i as u64).map_mut(file) }.expect("rw");
         rw[0] = rw[0].wrapping_add(1);
         if i % 256 == 0 {
             rw.flush().expect("flush");
         }
         drop(rw);
         // SAFETY: private temporary file.
-        let cow =
-            unsafe { RawMmapOptions::new().offset(70_000).len(10).map_copy(file) }.expect("cow");
+        let cow = unsafe { MmapOptions::new().offset(70_000).len(10).map_copy(file) }.expect("cow");
         drop(cow);
         // SAFETY: private temporary file; empty window, no OS mapping.
-        let empty = unsafe { RawMmapOptions::new().len(0).map(file) }.expect("empty");
+        let empty = unsafe { MmapOptions::new().len(0).map(file) }.expect("empty");
         drop(empty);
-        let anon = RawMmapMut::map_anon(4096 * (1 + i % 4)).expect("anon");
+        let anon = MmapMut::map_anon(4096 * (1 + i % 4)).expect("anon");
         drop(anon);
     }
 }
@@ -165,8 +163,8 @@ fn map_drop_cycles_do_not_leak_mappings_or_handles() {
     // Positive control: live mappings ARE visible to the counters, so
     // the assertions above are meaningful.
     // SAFETY: private temporary file.
-    let held: Vec<RawMmap> = (0..32)
-        .map(|_| unsafe { RawMmap::map(&file) }.expect("held"))
+    let held: Vec<Mmap> = (0..32)
+        .map(|_| unsafe { Mmap::map(&file) }.expect("held"))
         .collect();
     if let (Some(b), Some(a)) = (maps_after, mapping_count()) {
         assert!(a >= b + 32, "32 live mappings not counted: {b} -> {a}");

@@ -1,4 +1,4 @@
-//! Concurrency and churn tests for `mmap_io::raw`: shared readers
+//! Concurrency and churn tests for `mmap_lib`: shared readers
 //! across threads (`Send + Sync`), and thousands of map / drop cycles
 //! with data checks.
 //!
@@ -10,7 +10,8 @@ use std::fs::OpenOptions;
 use std::sync::Arc;
 use std::thread;
 
-use mmap_io::raw::{offset_granularity, RawMmap, RawMmapMut, RawMmapOptions};
+use mmap_lib::mem::offset_granularity;
+use mmap_lib::{Mmap, MmapMut, MmapOptions};
 
 fn pattern(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i.wrapping_mul(31) % 256) as u8).collect()
@@ -32,7 +33,7 @@ fn many_threads_read_one_shared_mapping() {
     std::fs::write(&path, &data).expect("write");
     let file = std::fs::File::open(&path).expect("open");
     // SAFETY: private temporary file, never modified while mapped.
-    let map = unsafe { RawMmap::map(&file) }.expect("map");
+    let map = unsafe { Mmap::map(&file) }.expect("map");
     drop(file);
     let expected = checksum(&data);
 
@@ -83,7 +84,7 @@ fn mutable_mapping_moves_between_threads() {
         .expect("create");
     file.set_len(1 << 16).expect("set_len");
     // SAFETY: private temporary file.
-    let mut map = unsafe { RawMmapMut::map_mut(&file) }.expect("map");
+    let mut map = unsafe { MmapMut::map_mut(&file) }.expect("map");
     for round in 0..8u8 {
         map = thread::spawn(move || {
             map.iter_mut().for_each(|b| *b = round);
@@ -122,7 +123,7 @@ fn parallel_writers_on_disjoint_mappings_of_one_file() {
                 // SAFETY: private temporary file; each thread maps and
                 // writes a disjoint byte range.
                 let mut m = unsafe {
-                    RawMmapOptions::new()
+                    MmapOptions::new()
                         .offset((t * chunk) as u64)
                         .len(chunk)
                         .map_mut(&file)
@@ -161,27 +162,22 @@ fn map_drop_churn_with_data_checks() {
         let off = (i * 7919) % size;
         // SAFETY: private temporary file; the RW mapping below writes
         // back the same bytes it read, so readers see stable data.
-        let ro = unsafe { RawMmapOptions::new().offset(off as u64).map(&file) }.expect("ro");
+        let ro = unsafe { MmapOptions::new().offset(off as u64).map(&file) }.expect("ro");
         assert_eq!(ro.first().copied(), data.get(off).copied());
         drop(ro);
         // SAFETY: as above.
-        let mut rw = unsafe {
-            RawMmapOptions::new()
-                .offset(off as u64)
-                .len(1)
-                .map_mut(&file)
-        }
-        .expect("rw");
+        let mut rw =
+            unsafe { MmapOptions::new().offset(off as u64).len(1).map_mut(&file) }.expect("rw");
         rw[0] = data[off];
         if i % 500 == 0 {
             rw.flush().expect("flush");
         }
         drop(rw);
         // SAFETY: as above.
-        let mut cow = unsafe { RawMmapOptions::new().map_copy(&file) }.expect("cow");
+        let mut cow = unsafe { MmapOptions::new().map_copy(&file) }.expect("cow");
         cow[off] ^= 0xFF;
         drop(cow);
-        let anon = RawMmapMut::map_anon(1 + i % 8192).expect("anon");
+        let anon = MmapMut::map_anon(1 + i % 8192).expect("anon");
         assert_eq!(anon[anon.len() - 1], 0);
     }
     drop(file);

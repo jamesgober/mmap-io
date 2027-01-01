@@ -1,4 +1,4 @@
-//! Integration tests for `mmap_io::raw`: size and offset edge
+//! Integration tests for `mmap_lib`: size and offset edge
 //! matrices, data integrity through independent reads, flush ranges,
 //! copy-on-write isolation, shared visibility, and lifetime rules.
 //!
@@ -10,10 +10,11 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use mmap_io::raw::{offset_granularity, RawMmap, RawMmapMut, RawMmapOptions};
+use mmap_lib::mem::offset_granularity;
+use mmap_lib::{Mmap, MmapMut, MmapOptions};
 
 fn page() -> usize {
-    mmap_io::utils::page_size()
+    mmap_lib::mem::page_size().expect("page size")
 }
 
 fn gran() -> usize {
@@ -71,8 +72,8 @@ fn offsets(file_len: usize) -> Vec<u64> {
     v
 }
 
-fn opts(offset: u64, len: Option<usize>) -> RawMmapOptions {
-    let mut o = RawMmapOptions::new();
+fn opts(offset: u64, len: Option<usize>) -> MmapOptions {
+    let mut o = MmapOptions::new();
     o.offset(offset);
     if let Some(l) = len {
         o.len(l);
@@ -302,11 +303,11 @@ fn ro_mapping_sees_writes_from_separate_rw_mapping() {
     let file = rw_file(&path, &pattern(size, 0));
     // SAFETY: private temporary file. No slice borrowed from `ro` is
     // alive while `rw` is written.
-    let ro = unsafe { RawMmap::map(&file) }.expect("ro");
+    let ro = unsafe { Mmap::map(&file) }.expect("ro");
     // SAFETY: as above.
     let ro_window = unsafe { opts(gran() as u64 + 1, Some(50)).map(&file) }.expect("ro window");
     // SAFETY: as above.
-    let mut rw = unsafe { RawMmapMut::map_mut(&file) }.expect("rw");
+    let mut rw = unsafe { MmapMut::map_mut(&file) }.expect("rw");
     rw[0] = 0xA1;
     rw[gran() + 1] = 0xB2;
     rw[size - 1] = 0xC3;
@@ -332,11 +333,11 @@ fn mapping_outlives_file_handle() {
 
     let file = rw_file(&path, &data);
     // SAFETY: private temporary file.
-    let ro = unsafe { RawMmap::map(&file) }.expect("ro");
+    let ro = unsafe { Mmap::map(&file) }.expect("ro");
     // SAFETY: private temporary file.
     let mut rw = unsafe { opts(1, None).map_mut(&file) }.expect("rw");
     // SAFETY: private temporary file.
-    let mut cow = unsafe { RawMmapOptions::new().map_copy(&file) }.expect("cow");
+    let mut cow = unsafe { MmapOptions::new().map_copy(&file) }.expect("cow");
     drop(file);
 
     assert!(ro[..] == data[..]);
@@ -361,7 +362,7 @@ fn flush_is_durable_across_reopen() {
     for &size in &[4096usize, 1 << 20] {
         let file = rw_file(&path, &vec![0u8; size]);
         // SAFETY: private temporary file.
-        let mut m = unsafe { RawMmapMut::map_mut(&file) }.expect("map");
+        let mut m = unsafe { MmapMut::map_mut(&file) }.expect("map");
         let fill = pattern(size, 77);
         m.copy_from_slice(&fill);
         m.flush().expect("flush");
@@ -383,7 +384,7 @@ fn async_flush_variants_succeed_and_data_lands() {
     let path = dir.path().join("async.bin");
     let file = rw_file(&path, &[0u8; 10_000]);
     // SAFETY: private temporary file.
-    let mut m = unsafe { RawMmapMut::map_mut(&file) }.expect("map");
+    let mut m = unsafe { MmapMut::map_mut(&file) }.expect("map");
     m[9_999] = 1;
     m.flush_async().expect("flush_async");
     m.flush_async_range(9_000, 1_000)
@@ -401,14 +402,14 @@ fn permission_errors_are_reported_not_panicked() {
     std::fs::write(&path, b"abcdef").expect("write");
     let ro_handle = File::open(&path).expect("open ro");
     // SAFETY: private temporary file.
-    assert!(unsafe { RawMmapMut::map_mut(&ro_handle) }.is_err());
+    assert!(unsafe { MmapMut::map_mut(&ro_handle) }.is_err());
     // SAFETY: private temporary file.
-    assert!(unsafe { RawMmapOptions::new().offset(2).map_mut(&ro_handle) }.is_err());
+    assert!(unsafe { MmapOptions::new().offset(2).map_mut(&ro_handle) }.is_err());
     let wo_handle = OpenOptions::new().write(true).open(&path).expect("open wo");
     // SAFETY: private temporary file.
-    assert!(unsafe { RawMmap::map(&wo_handle) }.is_err());
+    assert!(unsafe { Mmap::map(&wo_handle) }.is_err());
     // SAFETY: private temporary file.
-    assert!(unsafe { RawMmapMut::map_mut(&wo_handle) }.is_err());
+    assert!(unsafe { MmapMut::map_mut(&wo_handle) }.is_err());
 }
 
 #[cfg_attr(miri, ignore = "FFI mmap syscalls are not supported by Miri")]
@@ -419,12 +420,12 @@ fn file_growth_after_mapping_is_not_visible_past_window() {
     let file = rw_file(&path, &pattern(100, 0));
     // SAFETY: private temporary file; growing (not truncating) the file
     // does not invalidate the mapped range.
-    let m = unsafe { RawMmap::map(&file) }.expect("map");
+    let m = unsafe { Mmap::map(&file) }.expect("map");
     file.set_len(10_000).expect("grow");
     assert_eq!(m.len(), 100);
     // A new mapping sees the new size.
     // SAFETY: as above.
-    let m2 = unsafe { RawMmap::map(&file) }.expect("map2");
+    let m2 = unsafe { Mmap::map(&file) }.expect("map2");
     assert_eq!(m2.len(), 10_000);
 }
 
@@ -440,7 +441,7 @@ fn anonymous_mappings_edge_sizes() {
         gran() + 1,
         4 << 20,
     ] {
-        let mut a = RawMmapMut::map_anon(len).expect("anon");
+        let mut a = MmapMut::map_anon(len).expect("anon");
         assert_eq!(a.len(), len);
         assert!(a.iter().all(|&b| b == 0));
         if len > 0 {
@@ -450,9 +451,9 @@ fn anonymous_mappings_edge_sizes() {
         }
         a.flush().expect("anon flush");
     }
-    let e = RawMmapMut::map_anon(usize::MAX).expect_err("too big");
+    let e = MmapMut::map_anon(usize::MAX).expect_err("too big");
     assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
-    assert!(RawMmapMut::map_anon(isize::MAX as usize + 1).is_err());
+    assert!(MmapMut::map_anon(isize::MAX as usize + 1).is_err());
 }
 
 #[cfg(windows)]
@@ -541,7 +542,7 @@ fn offsets_above_4_gib() {
     // A 5 GiB window does not fit in a 32-bit address space: error,
     // not truncation.
     // SAFETY: private temporary file.
-    let whole = unsafe { RawMmap::map(&file) };
+    let whole = unsafe { Mmap::map(&file) };
     if cfg!(target_pointer_width = "32") {
         let e = whole.expect_err("must not fit on 32-bit");
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
