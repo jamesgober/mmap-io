@@ -1,0 +1,8 @@
+//! The 2.0 API, part by part. It replaces the modules of 1.x next to it,
+//! which go away when the last part is done.
+
+mod error;
+mod map;
+
+pub use error::{Error, ErrorKind};
+pub use map::{open, Mmap};

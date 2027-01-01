@@ -76,6 +76,7 @@ pub mod raw;
 mod registry;
 pub mod segment;
 pub mod utils;
+mod v2;
 #[cfg(any(feature = "atomic", mmap_io_loom))]
 mod view_slots;
 mod views;
@@ -107,6 +108,7 @@ pub use manager::{
     copy_mmap, create_mmap, delete_mmap, flush, load_mmap, update_region, write_mmap,
 };
 pub use mmap::{MappedSlice, MappedSliceMut, MemoryMappedFile, MmapMode, TouchHint};
+pub use v2::{open, Error, ErrorKind, Mmap};
 
 #[cfg(feature = "advise")]
 pub use advise::MmapAdvice;

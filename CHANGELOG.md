@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The first part of the 2.0 API: reading.** `mmap_io::open(path)` gives an `Mmap`, which is used like a `&[u8]`. `refresh` makes visible what was appended to the file since, through a shared reference, and slices taken before stay valid. Clones share the memory and keep their own length. Its errors are the new `Error` with an `ErrorKind`, the operation, the path and the system's answer. The 1.x types are still here and go away when the 2.0 API is complete.
+
 ### Changed
 
 - **macOS: `flush` waits for the drive.** It called `msync` and `fsync`, which leave the data in the drive's own cache, where a power cut can lose it. It now uses `F_FULLFSYNC`, as Rust's `File::sync_data` does. A flush takes longer there: 0.76 ms instead of 0.16 ms for one page in our test. Linux and Windows already wait for the drive. `RawMmapMut::flush` changes in the same way, and a writable raw mapping keeps one file descriptor open there for it; `flush_with(FlushLevel::Written)` is the old behaviour.
