@@ -21,7 +21,7 @@ use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 
 use super::range::Layout;
-use super::{Access, FlushLevel, MapFlags, Protection};
+use super::{Access, Exclude, FlushLevel, MapFlags, Protection};
 
 type Handle = *mut c_void;
 type Bool = i32;
@@ -670,6 +670,22 @@ pub(crate) unsafe fn advise(addr: *mut u8, count: usize, advice: crate::Advice) 
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+/// Windows has no `fork`, and no way to keep a part of the memory out of
+/// every kind of crash dump.
+///
+/// # Safety
+///
+/// Trivially safe; `unsafe` only to match the other backends.
+pub(crate) unsafe fn exclude(_base: *mut u8, _os_len: usize, from: Exclude) -> io::Result<()> {
+    match from {
+        Exclude::Fork => Ok(()),
+        Exclude::Dumps => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Windows cannot keep memory out of crash dumps",
+        )),
     }
 }
 

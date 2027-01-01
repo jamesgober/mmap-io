@@ -10,7 +10,7 @@ use std::io;
 use std::ptr::NonNull;
 
 use super::range::Layout;
-use super::{Access, FlushLevel, MapFlags, Protection};
+use super::{Access, Exclude, FlushLevel, MapFlags, Protection};
 
 /// No mapping can exist on this target, so there is nothing to back.
 #[derive(Debug)]
@@ -81,6 +81,15 @@ pub(crate) unsafe fn flush(
     _backing: &Backing,
     _mode: FlushLevel,
 ) -> io::Result<()> {
+    Err(unsupported())
+}
+
+/// Never reached: no non-empty mapping exists on this target.
+///
+/// # Safety
+///
+/// Trivially safe; `unsafe` only to match the other backends.
+pub(crate) unsafe fn exclude(_base: *mut u8, _os_len: usize, _from: Exclude) -> io::Result<()> {
     Err(unsupported())
 }
 

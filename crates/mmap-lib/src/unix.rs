@@ -19,7 +19,7 @@ use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::range::Layout;
-use super::{Access, FlushLevel, MapFlags, Protection};
+use super::{Access, Exclude, FlushLevel, MapFlags, Protection};
 
 // glibc and bionic (Android) expose a 64-bit file offset only through
 // the `*64` entry points on 32-bit targets; on 64-bit targets the two
@@ -557,6 +557,50 @@ pub(crate) unsafe fn advise(addr: *mut u8, count: usize, advice: crate::Advice) 
     // MADV_DONTNEED only drops page table entries and the next access
     // reads the same bytes back from the page cache.
     let rc = unsafe { libc::madvise(addr.cast::<libc::c_void>(), count, flag) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Keep a whole mapping out of child processes or core dumps.
+///
+/// # Safety
+///
+/// `base` / `os_len` must describe exactly one live mapping created by this
+/// module.
+pub(crate) unsafe fn exclude(base: *mut u8, os_len: usize, from: Exclude) -> io::Result<()> {
+    let base = base.cast::<libc::c_void>();
+    // SAFETY (all calls): a whole live mapping (caller contract). None of them
+    // reads or writes the memory or changes it for this process.
+    let rc = match from {
+        // Nothing forks under Miri, and it does not know the calls below.
+        Exclude::Fork if cfg!(miri) => 0,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Exclude::Fork => unsafe { libc::madvise(base, os_len, libc::MADV_DONTFORK) },
+        #[cfg(target_vendor = "apple")]
+        Exclude::Fork => unsafe { libc::minherit(base, os_len, libc::VM_INHERIT_NONE) },
+        #[cfg(target_os = "freebsd")]
+        Exclude::Fork => unsafe { libc::minherit(base, os_len, libc::INHERIT_NONE) },
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Exclude::Dumps if !cfg!(miri) => unsafe {
+            libc::madvise(base, os_len, libc::MADV_DONTDUMP)
+        },
+        #[cfg(target_os = "freebsd")]
+        Exclude::Dumps => unsafe { libc::madvise(base, os_len, libc::MADV_NOCORE) },
+        #[allow(unreachable_patterns)]
+        _ => {
+            let _ = (base, os_len);
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                match from {
+                    Exclude::Fork => "this system cannot keep memory out of child processes",
+                    Exclude::Dumps => "this system cannot keep memory out of core dumps",
+                },
+            ));
+        }
+    };
     if rc == 0 {
         Ok(())
     } else {
