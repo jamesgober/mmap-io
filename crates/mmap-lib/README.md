@@ -67,6 +67,16 @@ mapping it again with `memmap2` takes about 2,090 and 336 us. (Ryzen 9 9950X3D,
 Windows 11 on NTFS and WSL2 on ext4, all pages of the file in use, medians of
 five rounds of 300 appends, 2027-01-01.)
 
+## When is it on the disk?
+
+`flush` returns when the drive says the data is safe, on every system. If that
+is more than you need, `flush_with` takes a level:
+
+- `Durable`: what `flush` does. Survives a power cut.
+- `Written`: handed to the drive, maybe still in its cache. Faster on macOS and
+  Windows, and the same as `Durable` on Linux.
+- `Start`: write soon, do not wait.
+
 ## Coming from memmap2
 
 `Mmap`, `MmapMut` and `MmapOptions` are named and used as in `memmap2`. What
@@ -78,6 +88,7 @@ differs:
 | `DontNeed` on private memory | `unsafe`, in `UncheckedAdvice` | Refused with an error |
 | `map` takes | Files and raw descriptors | `&File` |
 | Following a growing file | Map it again, or `mremap` on Linux | `GrowMmap`, on all systems |
+| `flush` on macOS | Data may stay in the cache of the drive | Waits for the drive |
 | `huge` | Takes a page size | Takes the system's default huge page size |
 | Executable mappings, `mremap`, `map_raw` | Yes | No |
 | Dependencies on Windows | None | None |

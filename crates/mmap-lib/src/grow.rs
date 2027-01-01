@@ -9,7 +9,7 @@ use std::slice;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use crate::{os, range, FlushMode};
+use crate::{os, range, FlushLevel};
 
 /// A mapping of a whole file that grows with the file and never moves.
 ///
@@ -347,6 +347,29 @@ impl GrowMmap {
     ///
     /// See [`map_mut`](Self::map_mut).
     pub fn flush_range(&self, offset: usize, len: usize) -> io::Result<()> {
+        self.flush_range_with(offset, len, FlushLevel::Durable)
+    }
+
+    /// [`flush_range`](Self::flush_range) with a choice of how long to wait.
+    ///
+    /// # Errors
+    ///
+    /// As for [`flush_range`](Self::flush_range). See also
+    /// [`MmapMut::flush_with`](crate::MmapMut::flush_with).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use mmap_lib::{FlushLevel, GrowMmap};
+    ///
+    /// let file = tempfile::tempfile()?;
+    /// file.set_len(100)?;
+    /// // SAFETY: the file is private to this example and never shortened.
+    /// let map = unsafe { GrowMmap::map_mut(&file, 1 << 20)? };
+    /// map.flush_range_with(0, 100, FlushLevel::Start)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn flush_range_with(&self, offset: usize, len: usize, level: FlushLevel) -> io::Result<()> {
         let span = range::flush_span(0, self.len(), offset, len, os::page_size()?)?;
         let Some((start, count)) = span.filter(|_| self.writable) else {
             return Ok(());
@@ -355,7 +378,7 @@ impl GrowMmap {
         let addr = self.as_mut_ptr().wrapping_add(start);
         // SAFETY: `flush_span` returned a page-aligned, non-empty range
         // inside the visible bytes of a live shared writable view.
-        unsafe { os::flush_shared(addr, count, &self.file, FlushMode::Sync) }
+        unsafe { os::flush_shared(addr, count, &self.file, level) }
     }
 
     #[inline]

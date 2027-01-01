@@ -283,7 +283,7 @@ be reviewed apart:
 - `mem.rs`: `advise`, `lock` and `unlock` by address, `unsafe fn` because
   they cannot check that the range is mapped. `MemoryMappedFile` calls
   them under its own guard, with a range it has validated.
-- `file.rs`: `fsync` and `start_writeback`, safe: they take a `&File` and
+- `file.rs`: `sync` and `start_writeback`, safe: they take a `&File` and
   no memory.
 
 - `grow.rs`: `GrowMmap`, below.
@@ -396,14 +396,15 @@ The managed layer has no `unsafe` on the flush path. `flush()` and
 `flush_range()` call the raw layer, which issues `msync(MS_SYNC)` on
 Unix and `FlushViewOfFile` + `FlushFileBuffers` on Windows over a range
 validated by `range::flush_span`, while holding a read guard so the
-mapping cannot be replaced during the call. On macOS `raw::fsync` on the
-mapping's own file follows, because `msync` there returns success when
-the volume is full.
+mapping cannot be replaced during the call. On macOS and the
+BSDs the guard is released after `msync`, and `mmap_lib::file::sync` on the
+mapping's own file follows: on macOS `msync` leaves the data in the cache
+of the drive and returns success when the volume is full.
 
 `schedule_flush()` / `schedule_flush_range()` (1.1) hold the same read
 guard and validate the range the same way. On Linux they call
 `sync_file_range(SYNC_FILE_RANGE_WRITE)` on the backing file
-descriptor (`raw::unix::start_writeback`): the call takes an fd and two
+descriptor (`mmap_lib::file::start_writeback`): the call takes an fd and two
 integers, touches no memory, and only queues already-dirty page-cache
 pages for write-out. Elsewhere they use the raw layer's
 `flush_async_range` (`msync(MS_ASYNC)` / `FlushViewOfFile`). Neither

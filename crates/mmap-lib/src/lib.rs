@@ -40,8 +40,8 @@
 //!   are hidden.
 //! - Zero-length windows (empty file, `len(0)`, offset at end of file)
 //!   create no OS mapping at all and deref to an empty slice.
-//! - `flush` is durable: `msync(MS_SYNC)` on Unix,
-//!   `FlushViewOfFile` + `FlushFileBuffers` on Windows.
+//! - `flush` waits until the drive says the data is safe, on every system.
+//!   [`FlushLevel`] has the faster choices.
 //! - Access through `Deref` is a pointer and a length: no allocation,
 //!   no lock, no syscall.
 //! - A mapping stays valid after the `File` it was created from is
@@ -177,14 +177,24 @@ pub(crate) struct MapFlags {
     pub(crate) huge: bool,
 }
 
-/// Whether a flush waits for the data to reach stable storage.
+/// How far a flush goes before it returns.
+///
+/// | | Linux, Android | macOS, BSD | Windows |
+/// |---|---|---|---|
+/// | `Start` | `msync(MS_ASYNC)`, which does nothing | `msync(MS_ASYNC)` | `FlushViewOfFile` |
+/// | `Written` | as `Durable` | `msync(MS_SYNC)` | `FlushViewOfFile` |
+/// | `Durable` | `msync(MS_SYNC)` | `msync(MS_SYNC)`, then [`file::sync`] | `FlushViewOfFile`, then `FlushFileBuffers` |
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FlushMode {
-    /// Block until durable (`MS_SYNC`, or `FlushViewOfFile` +
-    /// `FlushFileBuffers`).
-    Sync,
-    /// Start write-back and return (`MS_ASYNC`, or `FlushViewOfFile`).
-    Async,
+pub enum FlushLevel {
+    /// Ask the system to write the changes soon, and do not wait.
+    Start,
+    /// Wait until the changes are handed to the drive. They may still be in
+    /// its cache, and a power cut can lose them. Faster than `Durable` on
+    /// macOS and Windows.
+    Written,
+    /// Wait until the drive says that the changes are safe. They survive a
+    /// power cut, unless the drive says so too early.
+    Durable,
 }
 
 /// What the program will do with a range of memory. Every value is a hint
@@ -231,7 +241,7 @@ struct Mapping {
 // `Box<[u8]>` owns its allocation: the address is not shared with any
 // other Rust value, a mapping is valid process-wide (from every
 // thread), and `munmap` / `UnmapViewOfFile` may be called from any
-// thread. The Windows `Backing::Shared` variant holds a `File`, which
+// thread. Outside Linux `Backing::Shared` holds a `File`, which
 // is itself `Send + Sync`. Through `&Mapping` the public types only
 // produce `&[u8]` and raw pointers; `&mut [u8]` is produced only from
 // `&mut MmapMut`, so the borrow checker rules out data races inside
@@ -347,7 +357,7 @@ impl Mapping {
         Ok(Some((addr, count)))
     }
 
-    fn flush(&self, offset: usize, len: usize, mode: FlushMode) -> io::Result<()> {
+    fn flush(&self, offset: usize, len: usize, mode: FlushLevel) -> io::Result<()> {
         let Some((addr, count)) = self.span(offset, len)? else {
             return Ok(());
         };
@@ -1271,20 +1281,15 @@ impl MmapMut {
         self.map.ptr.as_ptr()
     }
 
-    /// Durably write all modified pages of the window to the file.
+    /// Write all changes to the file and wait until the drive has them
+    /// safely: [`FlushLevel::Durable`].
     ///
-    /// Unix: `msync(MS_SYNC)` over the page-aligned window. Windows:
-    /// `FlushViewOfFile` followed by `FlushFileBuffers` on a duplicate
-    /// of the file handle; `FlushViewOfFile` alone only hands the pages
-    /// to the file system cache and does not wait for the disk. On
-    /// return without error the data is on stable storage as far as
-    /// the OS can tell (macOS: like `fsync`, this does not force the
-    /// drive's own cache; use `F_FULLFSYNC` on the file for that).
-    /// One exception on macOS: `msync` returns success when the pages
-    /// could not be written because the volume is full. Only an `fsync`
-    /// on the file reports that: call [`file::fsync`] or
-    /// [`File::sync_all`] after this.
-    /// File metadata such as the modification time may not be updated.
+    /// Afterwards the data survives a power cut, on every system. File
+    /// metadata such as the modification time may not.
+    ///
+    /// One exception: on macOS and the BSDs, a mapping that was made from a read-only
+    /// [`Mmap`] with [`Mmap::make_mut`] does not know its file and only
+    /// reaches [`FlushLevel::Written`]. Call [`file::sync`] after it.
     ///
     /// Copy-on-write and anonymous mappings have nothing to write back;
     /// for them this returns `Ok(())` without a syscall.
@@ -1307,7 +1312,7 @@ impl MmapMut {
     /// # }
     /// ```
     pub fn flush(&self) -> io::Result<()> {
-        self.map.flush(0, self.map.len, FlushMode::Sync)
+        self.map.flush(0, self.map.len, FlushLevel::Durable)
     }
 
     /// Start writing all modified pages of the window back to the file
@@ -1335,7 +1340,7 @@ impl MmapMut {
     /// # }
     /// ```
     pub fn flush_async(&self) -> io::Result<()> {
-        self.map.flush(0, self.map.len, FlushMode::Async)
+        self.map.flush(0, self.map.len, FlushLevel::Start)
     }
 
     /// Durably write the modified pages that overlap
@@ -1366,7 +1371,54 @@ impl MmapMut {
     /// # }
     /// ```
     pub fn flush_range(&self, offset: usize, len: usize) -> io::Result<()> {
-        self.map.flush(offset, len, FlushMode::Sync)
+        self.map.flush(offset, len, FlushLevel::Durable)
+    }
+
+    /// [`flush`](Self::flush) with a choice of how long to wait.
+    ///
+    /// # Errors
+    ///
+    /// The OS error. On macOS, `Written` reports success although the volume
+    /// was full and nothing was written; `Durable` does not.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use mmap_lib::{FlushLevel, MmapMut};
+    ///
+    /// let file = tempfile::tempfile()?;
+    /// file.set_len(16)?;
+    /// // SAFETY: the temporary file is private to this example.
+    /// let mut map = unsafe { MmapMut::map_mut(&file)? };
+    /// map[0] = 1;
+    /// map.flush_with(FlushLevel::Written)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn flush_with(&self, level: FlushLevel) -> io::Result<()> {
+        self.map.flush(0, self.map.len, level)
+    }
+
+    /// [`flush_range`](Self::flush_range) with a choice of how long to wait.
+    ///
+    /// # Errors
+    ///
+    /// As for [`flush_range`](Self::flush_range) and
+    /// [`flush_with`](Self::flush_with).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use mmap_lib::{FlushLevel, MmapMut};
+    ///
+    /// let file = tempfile::tempfile()?;
+    /// file.set_len(10_000)?;
+    /// // SAFETY: the temporary file is private to this example.
+    /// let map = unsafe { MmapMut::map_mut(&file)? };
+    /// map.flush_range_with(5000, 1, FlushLevel::Start)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn flush_range_with(&self, offset: usize, len: usize, level: FlushLevel) -> io::Result<()> {
+        self.map.flush(offset, len, level)
     }
 
     /// Asynchronous variant of [`flush_range`](Self::flush_range), with
@@ -1389,7 +1441,7 @@ impl MmapMut {
     /// # }
     /// ```
     pub fn flush_async_range(&self, offset: usize, len: usize) -> io::Result<()> {
-        self.map.flush(offset, len, FlushMode::Async)
+        self.map.flush(offset, len, FlushLevel::Start)
     }
 }
 

@@ -6,7 +6,7 @@
 
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 
-use mmap_lib::{file, mem, Advice, Mmap, MmapMut, MmapOptions};
+use mmap_lib::{file, mem, Advice, FlushLevel, Mmap, MmapMut, MmapOptions};
 
 fn page() -> usize {
     mem::page_size().expect("page size")
@@ -78,20 +78,96 @@ fn locking_by_address() {
 }
 
 #[test]
-fn fsync_works_with_and_without_a_mapping() {
+fn sync_works_with_and_without_a_mapping() {
     let mut f = tempfile::tempfile().expect("file");
-    file::fsync(&f).expect("empty file");
+    file::sync(&f).expect("empty file");
     f.set_len(4096).expect("set_len");
     // SAFETY: the file is private to this test.
     let mut map = unsafe { MmapMut::map_mut(&f) }.expect("map");
     map[..5].copy_from_slice(b"hello");
     map.flush().expect("flush");
-    file::fsync(&f).expect("fsync");
+    file::sync(&f).expect("sync");
 
     let mut start = [0; 5];
     f.seek(SeekFrom::Start(0)).expect("seek");
     f.read_exact(&mut start).expect("read");
     assert_eq!(&start, b"hello");
+}
+
+const LEVELS: [FlushLevel; 3] = [FlushLevel::Start, FlushLevel::Written, FlushLevel::Durable];
+
+#[test]
+fn every_flush_level_on_every_kind_of_mapping() {
+    let mut f = tempfile::tempfile().expect("file");
+    f.set_len(3 * page() as u64).expect("set_len");
+    // SAFETY: the file is private to this test.
+    let (shared, private) = unsafe {
+        let options = MmapOptions::new();
+        (options.map_mut(&f), options.map_copy(&f))
+    };
+    let (mut shared, mut private) = (shared.expect("map_mut"), private.expect("map_copy"));
+    private[0] = 99;
+    let anon = MmapMut::map_anon(page()).expect("map_anon");
+    for (i, level) in LEVELS.into_iter().enumerate() {
+        let at = page() + i;
+        shared[at] = i as u8 + 1;
+        shared.flush_with(level).expect("flush_with");
+        shared.flush_range_with(at, 1, level).expect("one byte");
+        shared
+            .flush_range_with(3 * page(), 0, level)
+            .expect("empty");
+        let error = shared
+            .flush_range_with(3 * page(), 1, level)
+            .expect_err("outside");
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        private.flush_with(level).expect("private");
+        anon.flush_with(level).expect("anonymous");
+    }
+    let mut content = vec![0; 3 * page()];
+    f.seek(SeekFrom::Start(0)).expect("seek");
+    f.read_exact(&mut content).expect("read");
+    assert_eq!(content[page()..page() + 3], [1, 2, 3]);
+    assert_eq!(content[0], 0, "a private change reached the file");
+}
+
+/// On macOS and the BSDs such a mapping has no file to sync.
+#[cfg(unix)]
+#[test]
+fn flushing_a_mapping_that_was_read_only() {
+    let f = tempfile::tempfile().expect("file");
+    f.set_len(100).expect("set_len");
+    // SAFETY: the file is private to this test.
+    let map = unsafe { Mmap::map(&f) }.expect("map");
+    let mut map = map.make_mut().expect("make_mut");
+    map[0] = 1;
+    for level in LEVELS {
+        map.flush_with(level).expect("flush_with");
+    }
+    file::sync(&f).expect("sync");
+}
+
+/// A flush still works when the file the mapping was made from is closed.
+#[test]
+fn flushing_after_the_file_is_closed() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("f");
+    let open = || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+    };
+    let f = open().expect("open");
+    f.set_len(10).expect("set_len");
+    // SAFETY: the file is private to this test.
+    let mut map = unsafe { MmapMut::map_mut(&f) }.expect("map");
+    drop(f);
+    map.copy_from_slice(b"0123456789");
+    map.flush().expect("flush");
+    drop(map);
+    assert_eq!(std::fs::read(&path).expect("read"), b"0123456789");
 }
 
 #[test]

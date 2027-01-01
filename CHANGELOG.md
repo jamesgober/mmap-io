@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **macOS: `flush` waits for the drive.** It called `msync` and `fsync`, which leave the data in the drive's own cache, where a power cut can lose it. It now uses `F_FULLFSYNC`, as Rust's `File::sync_data` does. A flush takes longer there: 0.76 ms instead of 0.16 ms for one page in our test. Linux and Windows already wait for the drive. `RawMmapMut::flush` changes in the same way, and a writable raw mapping keeps one file descriptor open there for it; `flush_with(FlushLevel::Written)` is the old behaviour.
 - **The platform layer is a crate of its own, `mmap-lib`.** `mmap_io::raw` is a re-export of it and works as before, with two differences: `advise`, `lock` and `unlock` of the raw types no longer need the features `advise` and `locking`, and `{:?}` prints the types under their new names, `Mmap` and `MmapMut`.
 
 ## [1.5.0] - 2026-12-31

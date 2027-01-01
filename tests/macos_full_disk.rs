@@ -146,7 +146,7 @@ fn growing_a_sparse_file_reserves_the_new_part() {
 }
 
 /// `msync` returns 0 on macOS when the volume has no room for the pages;
-/// only `fsync` reports it. `flush` said `Ok` and the data was lost.
+/// only syncing the file reports it. `flush` said `Ok` and the data was lost.
 #[test]
 fn flush_reports_a_full_volume() {
     let Some(volume) = Volume::new() else { return };
