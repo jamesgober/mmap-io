@@ -16,7 +16,7 @@
 
 use std::fs::OpenOptions;
 
-use mmap_lib::{Mmap, MmapMut, MmapOptions};
+use mmap_lib::{GrowMmap, Mmap, MmapMut, MmapOptions};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn mapping_count() -> Option<usize> {
@@ -157,6 +157,27 @@ fn map_drop_cycles_do_not_leak_mappings_or_handles() {
         assert!(a <= b + 4, "mapping count grew from {b} to {a}");
     }
     if let (Some(b), Some(a)) = (handles_before, handles_after) {
+        assert!(a <= b + 4, "handle count grew from {b} to {a}");
+    }
+
+    // The same for a mapping that grows, with and without content.
+    let empty = tempfile::tempfile_in(dir.path()).expect("empty");
+    let growable = |file| {
+        // SAFETY: private temporary files that nothing shortens.
+        let map = unsafe { GrowMmap::map(file, 1 << 20) }.expect("growable");
+        map.refresh().expect("refresh");
+    };
+    growable(&file);
+    growable(&empty);
+    let (maps_before, handles_before) = (mapping_count(), handle_count());
+    for _ in 0..1_000 {
+        growable(&file);
+        growable(&empty);
+    }
+    if let (Some(b), Some(a)) = (maps_before, mapping_count()) {
+        assert!(a <= b + 4, "mapping count grew from {b} to {a}");
+    }
+    if let (Some(b), Some(a)) = (handles_before, handle_count()) {
         assert!(a <= b + 4, "handle count grew from {b} to {a}");
     }
 

@@ -126,3 +126,58 @@ pub(crate) unsafe fn lock(_addr: *mut u8, _count: usize, _lock: bool) -> io::Res
 ///
 /// Trivially safe; `unsafe` only to match the other backends.
 pub(crate) unsafe fn unmap(_base: *mut u8, _map_len: usize, _backing: &Backing) {}
+
+/// Always fails with `Unsupported`.
+pub(crate) fn file_len(_file: &File) -> io::Result<u64> {
+    Err(unsupported())
+}
+
+/// Always fails with `Unsupported`.
+pub(crate) fn check_growable(_file: &File, _writable: bool) -> io::Result<()> {
+    Err(unsupported())
+}
+
+/// Never reached: no non-empty mapping exists on this target.
+///
+/// # Safety
+///
+/// Trivially safe; `unsafe` only to match the other backends.
+pub(crate) unsafe fn flush_shared(
+    _addr: *mut u8,
+    _count: usize,
+    _file: &File,
+    _mode: FlushMode,
+) -> io::Result<()> {
+    Err(unsupported())
+}
+
+/// Never constructed on this target.
+pub(crate) struct GrowView;
+
+/// Always fails with `Unsupported`.
+///
+/// # Safety
+///
+/// Trivially safe; `unsafe` only to match the other backends.
+pub(crate) unsafe fn map_growable(
+    _file: &File,
+    _writable: bool,
+    _file_len: usize,
+    _capacity: usize,
+) -> io::Result<(NonNull<u8>, GrowView)> {
+    Err(unsupported())
+}
+
+impl GrowView {
+    /// Never reached.
+    pub(crate) fn extend(&self, _file_len: usize) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    /// Never reached.
+    ///
+    /// # Safety
+    ///
+    /// Trivially safe; `unsafe` only to match the other backends.
+    pub(crate) unsafe fn unmap(self, _base: NonNull<u8>, _capacity: usize) {}
+}

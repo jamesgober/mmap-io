@@ -119,7 +119,7 @@ jobs:
       - name: Concurrency tests
         run: >-
           cargo test -p mmap-lib -Zbuild-std --target x86_64-unknown-linux-gnu
-          --test concurrency
+          --test concurrency --test grow
 
   asan:
     name: lib AddressSanitizer
