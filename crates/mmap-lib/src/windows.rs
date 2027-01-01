@@ -355,28 +355,244 @@ pub(crate) unsafe fn flush(
 ) -> io::Result<()> {
     match backing {
         Backing::Private => Ok(()),
-        Backing::Shared(file) => {
-            // SAFETY: the range lies inside a live view (caller
-            // contract) and `count` is non-zero; MSDN documents that a
-            // count of zero means "to the end of the mapping", which
-            // `flush_span` never produces. FlushViewOfFile only writes
-            // pages back; it does not touch their contents.
-            let ok = unsafe { FlushViewOfFile(addr.cast::<c_void>().cast_const(), count) };
-            if ok == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            match mode {
-                FlushMode::Async => Ok(()),
-                // `File::sync_data` is `FlushFileBuffers` on Windows.
-                FlushMode::Sync => file.sync_data(),
-            }
-        }
+        // SAFETY: the caller's contract.
+        Backing::Shared(file) => unsafe { flush_shared(addr, count, file, mode) },
+    }
+}
+
+/// [`flush`] for a shared writable view of `file`.
+///
+/// # Safety
+///
+/// As for [`flush`].
+pub(crate) unsafe fn flush_shared(
+    addr: *mut u8,
+    count: usize,
+    file: &File,
+    mode: FlushMode,
+) -> io::Result<()> {
+    // SAFETY: the range lies inside a live view (caller contract) and
+    // `count` is non-zero; MSDN documents that a count of zero means "to the
+    // end of the mapping", which `flush_span` never produces.
+    // FlushViewOfFile only writes pages back; it does not touch their
+    // contents.
+    let ok = unsafe { FlushViewOfFile(addr.cast::<c_void>().cast_const(), count) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    match mode {
+        FlushMode::Async => Ok(()),
+        // `File::sync_data` is `FlushFileBuffers` on Windows.
+        FlushMode::Sync => file.sync_data(),
     }
 }
 
 /// `FlushFileBuffers`, which is what `File::sync_all` calls here.
 pub(crate) fn fsync(file: &File) -> io::Result<()> {
     file.sync_all()
+}
+
+/// Length of `file` in bytes. One system call, where `File::metadata` makes
+/// two or more.
+pub(crate) fn file_len(file: &File) -> io::Result<u64> {
+    extern "system" {
+        fn GetFileSizeEx(file: Handle, size: *mut i64) -> Bool;
+    }
+    let mut size = 0;
+    // SAFETY: a handle borrowed from a live `File` and a valid place for
+    // the result.
+    if unsafe { GetFileSizeEx(file.as_raw_handle(), &mut size) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    u64::try_from(size).map_err(|_| io::Error::other("the system reported a negative file size"))
+}
+
+/// Growing in place. The documented functions cannot do it: a section made
+/// by `CreateFileMappingW` cannot be extended through any of them.
+mod nt {
+    use super::{c_void, io, Dword, Handle};
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        pub(super) fn NtCreateSection(
+            section: *mut Handle,
+            access: Dword,
+            attributes: *const c_void,
+            maximum_size: *const i64,
+            page_protection: Dword,
+            attributes_of_allocation: Dword,
+            file: Handle,
+        ) -> i32;
+        pub(super) fn NtMapViewOfSection(
+            section: Handle,
+            process: Handle,
+            base: *mut *mut c_void,
+            zero_bits: usize,
+            commit_size: usize,
+            offset: *mut i64,
+            view_size: *mut usize,
+            inherit: Dword,
+            allocation_type: Dword,
+            protection: Dword,
+        ) -> i32;
+        pub(super) fn NtExtendSection(section: Handle, new_size: *mut i64) -> i32;
+        fn RtlNtStatusToDosError(status: i32) -> Dword;
+    }
+
+    pub(super) const SECTION_MAP_WRITE: Dword = 0x02;
+    pub(super) const SECTION_MAP_READ: Dword = 0x04;
+    pub(super) const SECTION_EXTEND_SIZE: Dword = 0x10;
+    pub(super) const SEC_COMMIT: Dword = 0x0800_0000;
+    pub(super) const MEM_RESERVE: Dword = 0x2000;
+    pub(super) const VIEW_UNMAP: Dword = 2;
+    pub(super) const CURRENT_PROCESS: Handle = -1_isize as Handle;
+
+    /// Negative values are errors.
+    pub(super) fn check(status: i32) -> io::Result<()> {
+        if status >= 0 {
+            return Ok(());
+        }
+        // SAFETY: takes and returns a number.
+        let code = unsafe { RtlNtStatusToDosError(status) };
+        Err(io::Error::from_raw_os_error(code as i32))
+    }
+}
+
+/// A section handle, closed when dropped.
+struct Section(Handle);
+
+impl Drop for Section {
+    fn drop(&mut self) {
+        // SAFETY: this value owns the handle.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// The view of a [`GrowMmap`](crate::GrowMmap): address space for the whole
+/// capacity, of which the part that the section covers is accessible.
+pub(crate) struct GrowView {
+    section: Section,
+}
+
+/// Whether [`map_growable`] will accept the empty `file` once it has
+/// content. The system needs the right to write anywhere in the file, which
+/// a handle opened for reading or for appending does not have.
+pub(crate) fn check_growable(file: &File, _writable: bool) -> io::Result<()> {
+    const ERROR_FILE_INVALID: i32 = 1006;
+    // SAFETY: a handle borrowed from a live `File`, default attributes, no
+    // name, and a size of 0 for "as long as the file", which does not change
+    // the file.
+    let section = unsafe {
+        CreateFileMappingW(
+            file.as_raw_handle(),
+            ptr::null_mut(),
+            PAGE_READWRITE,
+            0,
+            0,
+            ptr::null(),
+        )
+    };
+    if !section.is_null() {
+        // Another thread filled the file meanwhile.
+        drop(Section(section));
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    // The rights are checked first. This one means the file is empty.
+    if error.raw_os_error() == Some(ERROR_FILE_INVALID) {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+/// Map `file`, which has `file_len` bytes, with address space for
+/// `capacity` bytes.
+///
+/// # Safety
+///
+/// `0 < file_len <= capacity`, and `capacity` is a multiple of the page size
+/// and at most `isize::MAX`. `file_len` is not larger than the file, or the
+/// file is made that long. Only the first `file_len` bytes may be touched,
+/// until [`GrowView::extend`]. The view is released with
+/// [`GrowView::unmap`].
+pub(crate) unsafe fn map_growable(
+    file: &File,
+    writable: bool,
+    file_len: usize,
+    capacity: usize,
+) -> io::Result<(NonNull<u8>, GrowView)> {
+    let size = section_size(file_len)?;
+    let mut handle: Handle = ptr::null_mut();
+    // SAFETY: valid places for the handle and the size, default attributes,
+    // a handle borrowed from a live `File`. The section is writable also for
+    // a read-only view: the system extends no other kind.
+    nt::check(unsafe {
+        nt::NtCreateSection(
+            &mut handle,
+            nt::SECTION_MAP_READ | nt::SECTION_MAP_WRITE | nt::SECTION_EXTEND_SIZE,
+            ptr::null(),
+            &size,
+            PAGE_READWRITE,
+            nt::SEC_COMMIT,
+            file.as_raw_handle(),
+        )
+    })?;
+    let section = Section(handle);
+    let mut base: *mut c_void = ptr::null_mut();
+    let mut view_size = capacity;
+    let protection = if writable {
+        PAGE_READWRITE
+    } else {
+        PAGE_READONLY
+    };
+    // SAFETY: the live section from above, this process, and valid places
+    // for the results. With a null base the system picks a free range, so no
+    // existing memory is touched. MEM_RESERVE lets the view be larger than
+    // the section; the rest is address space without access.
+    nt::check(unsafe {
+        nt::NtMapViewOfSection(
+            section.0,
+            nt::CURRENT_PROCESS,
+            &mut base,
+            0,
+            0,
+            ptr::null_mut(),
+            &mut view_size,
+            nt::VIEW_UNMAP,
+            nt::MEM_RESERVE,
+            protection,
+        )
+    })?;
+    match NonNull::new(base.cast::<u8>()) {
+        Some(base) => Ok((base, GrowView { section })),
+        None => Err(io::Error::other("the system returned a null view")),
+    }
+}
+
+fn section_size(len: usize) -> io::Result<i64> {
+    i64::try_from(len).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+}
+
+impl GrowView {
+    /// Make the first `file_len` bytes accessible.
+    pub(crate) fn extend(&self, file_len: usize) -> io::Result<()> {
+        let mut size = section_size(file_len)?;
+        // SAFETY: the live section this value owns and a valid place for the
+        // size. Extending makes more of the view accessible and changes
+        // nothing about the part that already is. The file already has this
+        // length, so it is not changed either.
+        nt::check(unsafe { nt::NtExtendSection(self.section.0, &mut size) })
+    }
+
+    /// # Safety
+    ///
+    /// `base` belongs to this view, and no reference into it outlives this
+    /// call.
+    pub(crate) unsafe fn unmap(self, base: NonNull<u8>, _capacity: usize) {
+        // SAFETY: the caller's contract. The section closes afterwards.
+        unsafe { UnmapViewOfFile(base.as_ptr().cast::<c_void>().cast_const()) };
+    }
 }
 
 /// Change the protection of a whole view.

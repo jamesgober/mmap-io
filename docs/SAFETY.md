@@ -286,6 +286,19 @@ be reviewed apart:
 - `file.rs`: `fsync` and `start_writeback`, safe: they take a `&File` and
   no memory.
 
+- `grow.rs`: `GrowMmap`, below.
+
+**Growing in place.** `GrowMmap` reserves address space for a fixed
+capacity and never moves. On Unix the mapping covers the whole capacity
+from the start, and the kernel checks each page against the length the file
+has when the page is touched. On Windows the view is larger than its
+section (`NtMapViewOfSection` with `MEM_RESERVE`), and `NtExtendSection`
+makes more of it accessible. The visible length is an atomic that only goes
+up. It is stored with `Release` after the system made the bytes accessible
+and loaded with `Acquire` before a slice is formed, so a slice never covers
+bytes past the end of the file, and growing changes nothing a slice can see.
+The constructors are `unsafe fn`: nobody may shorten the file.
+
 `MmapOptions::assume_file_len` skips asking the system for the length of
 the file. It is `unsafe`: a length larger than the file would let a window
 past its end through the check, and touching that faults.

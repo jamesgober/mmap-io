@@ -312,26 +312,131 @@ pub(crate) unsafe fn flush(
         Backing::Private => Ok(()),
         #[cfg(any(target_os = "linux", target_os = "android"))]
         Backing::Huge(_) => Ok(()),
-        Backing::Shared => {
-            let flags = match mode {
-                FlushMode::Sync => libc::MS_SYNC,
-                FlushMode::Async => libc::MS_ASYNC,
-            };
-            // SAFETY: the caller guarantees `addr` is page aligned
-            // (POSIX: EINVAL otherwise) and the range is inside a live
-            // MAP_SHARED mapping. `msync` only schedules or performs
-            // write-back of the pages; it does not read or write the
-            // memory from Rust's point of view. MS_SYNC blocks until
-            // the write completes (Linux implements it with
-            // vfs_fsync_range, so the data is durable on return);
-            // MS_ASYNC only schedules it.
-            let rc = unsafe { libc::msync(addr.cast::<libc::c_void>(), count, flags) };
-            if rc == 0 {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
-            }
-        }
+        // SAFETY: the caller's contract, for a shared writable mapping.
+        Backing::Shared => unsafe { msync(addr, count, mode) },
+    }
+}
+
+/// `msync`.
+///
+/// # Safety
+///
+/// As for [`flush`], and the mapping is a shared one.
+unsafe fn msync(addr: *mut u8, count: usize, mode: FlushMode) -> io::Result<()> {
+    let flags = match mode {
+        FlushMode::Sync => libc::MS_SYNC,
+        FlushMode::Async => libc::MS_ASYNC,
+    };
+    // SAFETY: the caller guarantees `addr` is page aligned (POSIX: EINVAL
+    // otherwise) and the range is inside a live MAP_SHARED mapping. `msync`
+    // only schedules or performs write-back of the pages; it does not read
+    // or write the memory from Rust's point of view. MS_SYNC blocks until
+    // the write completes (Linux implements it with vfs_fsync_range, so the
+    // data is durable on return); MS_ASYNC only schedules it.
+    let rc = unsafe { libc::msync(addr.cast::<libc::c_void>(), count, flags) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// [`flush`] for a [`GrowMmap`](crate::GrowMmap).
+///
+/// # Safety
+///
+/// As for [`flush`], and the mapping is a shared writable one of `file`.
+pub(crate) unsafe fn flush_shared(
+    addr: *mut u8,
+    count: usize,
+    _file: &File,
+    mode: FlushMode,
+) -> io::Result<()> {
+    // SAFETY: the caller's contract.
+    unsafe { msync(addr, count, mode) }
+}
+
+/// Length of `file` in bytes.
+pub(crate) fn file_len(file: &File) -> io::Result<u64> {
+    Ok(file.metadata()?.len())
+}
+
+/// Whether [`map_growable`] will accept the empty `file` once it has
+/// content.
+pub(crate) fn check_growable(file: &File, writable: bool) -> io::Result<()> {
+    // SAFETY: `fcntl(F_GETFL)` takes no pointer; the descriptor is borrowed
+    // from a live `File`.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if flags == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    match flags & libc::O_ACCMODE {
+        libc::O_RDWR => Ok(()),
+        libc::O_RDONLY if !writable => Ok(()),
+        // What `mmap` itself reports.
+        _ => Err(io::Error::from_raw_os_error(libc::EACCES)),
+    }
+}
+
+/// The mapping of a [`GrowMmap`](crate::GrowMmap). It covers the whole
+/// capacity from the start, and the kernel checks each page against the
+/// length the file has when the page is touched. So there is nothing to
+/// keep and nothing to do when the file grows.
+pub(crate) struct GrowView;
+
+/// Map the first `capacity` bytes of `file`, most of which may not exist
+/// yet.
+///
+/// # Safety
+///
+/// `capacity` is a non-zero multiple of the page size and at most
+/// `isize::MAX`. Only the first `_file_len` bytes may be touched, until the
+/// file is longer. The mapping is released with [`GrowView::unmap`].
+pub(crate) unsafe fn map_growable(
+    file: &File,
+    writable: bool,
+    _file_len: usize,
+    capacity: usize,
+) -> io::Result<(NonNull<u8>, GrowView)> {
+    let prot = if writable {
+        libc::PROT_READ | libc::PROT_WRITE
+    } else {
+        libc::PROT_READ
+    };
+    // SAFETY: as in `map_file`: no fixed address, a non-zero length, offset
+    // 0, a descriptor borrowed from a live `File`. POSIX allows a mapping
+    // that is longer than the file; only touching a page past the end is an
+    // error (SIGBUS), which the caller's contract excludes.
+    let addr = unsafe {
+        sys_mmap(
+            ptr::null_mut(),
+            capacity,
+            prot,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if addr == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    finish(addr, capacity).map(|base| (base, GrowView))
+}
+
+impl GrowView {
+    /// The file now has `_file_len` bytes: nothing to do.
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+    pub(crate) fn extend(&self, _file_len: usize) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// # Safety
+    ///
+    /// `base` and `capacity` belong to this view, and no reference into it
+    /// outlives this call.
+    pub(crate) unsafe fn unmap(self, base: NonNull<u8>, capacity: usize) {
+        // SAFETY: the caller's contract.
+        unsafe { libc::munmap(base.as_ptr().cast::<libc::c_void>(), capacity) };
     }
 }
 

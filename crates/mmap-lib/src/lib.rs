@@ -2,7 +2,7 @@
 //! checked ranges and errors instead of surprises.
 //!
 //! This crate makes the operating system calls that create, flush and
-//! release a mapping, and nothing else: no locks, no policy, no threads. It
+//! release a mapping, and nothing else: no lock to read, no policy, no threads. It
 //! depends on `libc` on Unix and on nothing on Windows.
 //!
 //! To read, share or change files in an application, use
@@ -21,6 +21,7 @@
 //!   ([`MmapOptions::map_copy`]), or anonymous
 //!   ([`MmapMut::map_anon`]). Derefs to `[u8]` and `mut [u8]`.
 //! - [`MmapOptions`]: builder for an offset / length window.
+//! - [`GrowMmap`]: a mapping that follows a growing file without moving.
 //! - [`mem`] and [`file`](mod@file): the same system calls for code that keeps its own
 //!   bookkeeping.
 //!
@@ -99,8 +100,11 @@ use std::slice;
 struct Readme;
 
 pub mod file;
+mod grow;
 pub mod mem;
 mod range;
+
+pub use grow::GrowMmap;
 
 #[cfg(unix)]
 mod unix;
