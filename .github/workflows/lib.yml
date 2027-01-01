@@ -83,6 +83,67 @@ jobs:
           test "$(deps aarch64-apple-darwin)" = libc
           test -z "$(deps x86_64-pc-windows-msvc)"
 
+  # On a disk that is really full: an error when the file is made longer, and
+  # never a crash or lost data when reserved space is written. The job fails
+  # if the test did not run. macOS runs in hardening.yml, next to the same
+  # test of mmap-io.
+  full-disk:
+    name: lib full disk (${{ matrix.fs }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, fs: ext4 }
+          - { os: ubuntu-latest, fs: tmpfs }
+          - { os: windows-latest, fs: NTFS }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: A 64 MiB volume (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          sudo mkdir -p /mnt/small
+          if [ "${{ matrix.fs }}" = ext4 ]; then
+            truncate -s 64M "$RUNNER_TEMP/small.img"
+            mkfs.ext4 -q "$RUNNER_TEMP/small.img"
+            sudo mount -o loop "$RUNNER_TEMP/small.img" /mnt/small
+          else
+            sudo mount -t tmpfs -o size=64m tmpfs /mnt/small
+          fi
+          sudo chown "$(id -u)" /mnt/small
+          echo "MMAP_IO_SMALL_FS=/mnt/small" >> "$GITHUB_ENV"
+
+      - name: A 64 MiB volume (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          @"
+          create vdisk file="$env:RUNNER_TEMP\small.vhdx" maximum=64 type=expandable
+          attach vdisk
+          create partition primary
+          format fs=ntfs quick
+          assign letter=Q
+          "@ | Set-Content "$env:RUNNER_TEMP\small.txt"
+          diskpart /s "$env:RUNNER_TEMP\small.txt"
+          if (-not (Test-Path Q:\)) { exit 1 }
+          "MMAP_IO_SMALL_FS=Q:\" >> $env:GITHUB_ENV
+
+      - name: Fill it
+        run: |
+          set -o pipefail
+          cargo test -p mmap-lib --test full_disk -- --nocapture 2>&1 | tee full-disk.log
+          grep -q "test result: ok. 1 passed" full-disk.log
+          ! grep -q skipped full-disk.log
+
   # Miri cannot map files. What runs is the arithmetic in src/range.rs.
   miri:
     name: lib Miri

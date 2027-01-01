@@ -283,7 +283,7 @@ be reviewed apart:
 - `mem.rs`: `advise`, `lock` and `unlock` by address, `unsafe fn` because
   they cannot check that the range is mapped. `MemoryMappedFile` calls
   them under its own guard, with a range it has validated.
-- `file.rs`: `sync` and `start_writeback`, safe: they take a `&File` and
+- `file.rs`: `sync`, `start_writeback` and `grow`, safe: they take a `&File` and
   no memory.
 
 - `grow.rs`: `GrowMmap`, below.

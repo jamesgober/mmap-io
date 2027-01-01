@@ -67,6 +67,11 @@ mapping it again with `memmap2` takes about 2,090 and 336 us. (Ryzen 9 9950X3D,
 Windows 11 on NTFS and WSL2 on ext4, all pages of the file in use, medians of
 five rounds of 300 appends, 2027-01-01.)
 
+To make a file longer yourself, use `file::grow` and not `set_len`. It also
+reserves the disk space, so a full disk is an error there. Without that, a
+write through the mapping hits the full disk later, and on Linux that kills the
+process.
+
 ## When is it on the disk?
 
 `flush` returns when the drive says the data is safe, on every system. If that

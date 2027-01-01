@@ -72,7 +72,6 @@ pub mod manager;
 mod map_lock;
 /// Memory-mapped file support.
 pub mod mmap;
-mod prealloc;
 pub mod raw;
 mod registry;
 pub mod segment;
