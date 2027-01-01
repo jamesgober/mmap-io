@@ -459,7 +459,7 @@ mod nt {
 }
 
 /// A section handle, closed when dropped.
-struct Section(Handle);
+pub(crate) struct Section(Handle);
 
 impl Drop for Section {
     fn drop(&mut self) {
@@ -468,17 +468,8 @@ impl Drop for Section {
     }
 }
 
-/// The view of a [`GrowMmap`](crate::GrowMmap): address space for the whole
-/// capacity, of which the part that the section covers is accessible.
-pub(crate) struct GrowView {
-    section: Section,
-}
-
-/// Whether [`map_growable`] will accept the empty `file` once it has
-/// content. The system needs the right to write anywhere in the file, which
-/// a handle opened for reading or for appending does not have.
-pub(crate) fn check_growable(file: &File, _writable: bool) -> io::Result<()> {
-    const ERROR_FILE_INVALID: i32 = 1006;
+/// A section as long as the file is now.
+fn whole_file(file: &File, protection: Dword) -> io::Result<Section> {
     // SAFETY: a handle borrowed from a live `File`, default attributes, no
     // name, and a size of 0 for "as long as the file", which does not change
     // the file.
@@ -486,24 +477,268 @@ pub(crate) fn check_growable(file: &File, _writable: bool) -> io::Result<()> {
         CreateFileMappingW(
             file.as_raw_handle(),
             ptr::null_mut(),
-            PAGE_READWRITE,
+            protection,
             0,
             0,
             ptr::null(),
         )
     };
-    if !section.is_null() {
-        // Another thread filled the file meanwhile.
-        drop(Section(section));
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    // The rights are checked first. This one means the file is empty.
-    if error.raw_os_error() == Some(ERROR_FILE_INVALID) {
-        Ok(())
+    if section.is_null() {
+        Err(io::Error::last_os_error())
     } else {
-        Err(error)
+        Ok(Section(section))
     }
+}
+
+/// Address space that views can be put into (Windows 10 1803 and later).
+/// Looked up at run time: a program linked against these functions would not
+/// start on an older system.
+mod placeholder {
+    use super::{c_void, Dword, Handle};
+    use std::sync::OnceLock;
+
+    type VirtualAlloc2 = unsafe extern "system" fn(
+        process: Handle,
+        base: *mut c_void,
+        size: usize,
+        allocation_type: Dword,
+        protection: Dword,
+        parameters: *mut c_void,
+        parameter_count: Dword,
+    ) -> *mut c_void;
+    type MapViewOfFile3 = unsafe extern "system" fn(
+        section: Handle,
+        process: Handle,
+        base: *mut c_void,
+        offset: u64,
+        view_size: usize,
+        allocation_type: Dword,
+        protection: Dword,
+        parameters: *mut c_void,
+        parameter_count: Dword,
+    ) -> *mut c_void;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Calls {
+        pub(super) reserve: VirtualAlloc2,
+        pub(super) map: MapViewOfFile3,
+    }
+
+    extern "system" {
+        fn GetModuleHandleA(name: *const u8) -> Handle;
+        fn GetProcAddress(module: Handle, name: *const u8) -> *const c_void;
+        pub(super) fn VirtualFree(address: *mut c_void, size: usize, free_type: Dword) -> i32;
+    }
+
+    pub(super) const MEM_RESERVE_PLACEHOLDER: Dword = 0x0004_0000;
+    pub(super) const MEM_REPLACE_PLACEHOLDER: Dword = 0x4000;
+    pub(super) const MEM_COALESCE_PLACEHOLDERS: Dword = 1;
+    pub(super) const MEM_PRESERVE_PLACEHOLDER: Dword = 2;
+    pub(super) const MEM_RELEASE: Dword = 0x8000;
+    pub(super) const PAGE_NOACCESS: Dword = 1;
+
+    pub(super) fn calls() -> Option<Calls> {
+        static CALLS: OnceLock<Option<Calls>> = OnceLock::new();
+        *CALLS.get_or_init(|| {
+            // SAFETY: names that end in a zero; the results are checked. The
+            // module is part of every process and is never unloaded.
+            let (reserve, map) = unsafe {
+                let module = GetModuleHandleA(b"kernelbase.dll\0".as_ptr());
+                if module.is_null() {
+                    return None;
+                }
+                (
+                    GetProcAddress(module, b"VirtualAlloc2\0".as_ptr()),
+                    GetProcAddress(module, b"MapViewOfFile3\0".as_ptr()),
+                )
+            };
+            if reserve.is_null() || map.is_null() {
+                return None;
+            }
+            // SAFETY: not null, and the addresses of exactly these functions,
+            // whose signatures are documented in memoryapi.h.
+            unsafe {
+                Some(Calls {
+                    reserve: std::mem::transmute::<*const c_void, VirtualAlloc2>(reserve),
+                    map: std::mem::transmute::<*const c_void, MapViewOfFile3>(map),
+                })
+            }
+        })
+    }
+}
+
+/// Views of one file, one behind the other, in address space that was set
+/// aside for the whole capacity. Each is made when the file has grown past
+/// the last page of the one before.
+///
+/// This is how a file is followed whose handle has no right to write. The
+/// system then refuses to extend a view, but the file may still grow.
+pub(crate) struct Stretches {
+    base: *mut u8,
+    /// A multiple of `page`.
+    capacity: usize,
+    page: usize,
+    /// Where each view ends, in bytes from `base`: multiples of `page`. The
+    /// rest up to `capacity` is one placeholder.
+    ends: Vec<usize>,
+    calls: placeholder::Calls,
+}
+
+impl Stretches {
+    /// # Safety
+    ///
+    /// `capacity` is a non-zero multiple of the page size.
+    unsafe fn reserve(calls: placeholder::Calls, capacity: usize) -> io::Result<Self> {
+        let page = page_size()?;
+        // SAFETY: this process, no fixed address, a non-zero multiple of the
+        // page size (caller contract). Nothing can be accessed yet.
+        let base = unsafe {
+            (calls.reserve)(
+                nt::CURRENT_PROCESS,
+                ptr::null_mut(),
+                capacity,
+                nt::MEM_RESERVE | placeholder::MEM_RESERVE_PLACEHOLDER,
+                placeholder::PAGE_NOACCESS,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if base.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            base: base.cast::<u8>(),
+            capacity,
+            page,
+            ends: Vec::new(),
+            calls,
+        })
+    }
+
+    fn mapped(&self) -> usize {
+        self.ends.last().copied().unwrap_or(0)
+    }
+
+    /// Make the first `file_len` bytes accessible.
+    ///
+    /// # Safety
+    ///
+    /// `file_len <= capacity`, and `file` is the file of the views made so
+    /// far.
+    unsafe fn extend(&mut self, file: &File, file_len: usize) -> io::Result<()> {
+        let start = self.mapped();
+        if file_len <= start {
+            // The last page was mapped whole. The system shows what is
+            // written behind the old end of the file.
+            return Ok(());
+        }
+        // At most `capacity`, a multiple of the page size.
+        let end = file_len.next_multiple_of(self.page);
+        let section = whole_file(file, PAGE_READONLY)?;
+        self.ends.reserve(1);
+        // In bounds: `start < capacity`.
+        let at = self.base.wrapping_add(start).cast::<c_void>();
+        if end < self.capacity {
+            // SAFETY: `[start, capacity)` is one placeholder; this cuts it in
+            // two at `end`, a page boundary inside it.
+            let cut = unsafe {
+                placeholder::VirtualFree(
+                    at,
+                    end - start,
+                    placeholder::MEM_RELEASE | placeholder::MEM_PRESERVE_PLACEHOLDER,
+                )
+            };
+            if cut == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        // SAFETY: a live section, this process, and a placeholder of exactly
+        // the pages of this view, so no memory in use is replaced. The size
+        // is the exact number of bytes, because the view may not be longer
+        // than the file; the system rounds it up to the placeholder.
+        let view = unsafe {
+            (self.calls.map)(
+                section.0,
+                nt::CURRENT_PROCESS,
+                at,
+                start as u64,
+                file_len - start,
+                placeholder::MEM_REPLACE_PLACEHOLDER,
+                PAGE_READONLY,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if view.is_null() {
+            let error = io::Error::last_os_error();
+            if end < self.capacity {
+                // SAFETY: the two placeholders from above, side by side. If
+                // joining them fails, later calls fail as well, and some
+                // address space stays reserved.
+                unsafe {
+                    placeholder::VirtualFree(
+                        at,
+                        self.capacity - start,
+                        placeholder::MEM_RELEASE | placeholder::MEM_COALESCE_PLACEHOLDERS,
+                    )
+                };
+            }
+            return Err(error);
+        }
+        self.ends.push(end);
+        Ok(())
+    }
+}
+
+impl Drop for Stretches {
+    fn drop(&mut self) {
+        let mut start = 0;
+        for end in &self.ends {
+            let view = self.base.wrapping_add(start).cast::<c_void>();
+            // SAFETY: the start of a view this value made. No reference into
+            // it is left: see `GrowView::unmap`.
+            unsafe { UnmapViewOfFile(view.cast_const()) };
+            start = *end;
+        }
+        if start < self.capacity {
+            let rest = self.base.wrapping_add(start).cast::<c_void>();
+            // SAFETY: the start of the placeholder behind the views. A size
+            // of 0 stands for all of it.
+            unsafe { placeholder::VirtualFree(rest, 0, placeholder::MEM_RELEASE) };
+        }
+    }
+}
+
+/// What is behind a [`GrowMmap`](crate::GrowMmap): address space for the
+/// whole capacity, of which the part that the file has is accessible.
+pub(crate) enum GrowView {
+    /// One view that the system extends. Needs the right to write anywhere
+    /// in the file.
+    Section(Section),
+    /// One view per stretch, for all other readable files.
+    Stretches(Stretches),
+}
+
+/// Whether [`map_growable`] will accept the empty `file` once it has
+/// content.
+pub(crate) fn check_growable(file: &File, writable: bool) -> io::Result<()> {
+    const ERROR_FILE_INVALID: i32 = 1006;
+    let check = |protection| match whole_file(file, protection) {
+        // The rights are checked first. This one means the file is empty.
+        Err(error) if error.raw_os_error() != Some(ERROR_FILE_INVALID) => Err(error),
+        // Or another thread filled the file meanwhile.
+        _ => Ok(()),
+    };
+    match check(PAGE_READWRITE) {
+        Err(error) if stretches_instead(&error, writable).is_some() => check(PAGE_READONLY),
+        done => done,
+    }
+}
+
+/// How to go on after the system refused an extendable view.
+fn stretches_instead(error: &io::Error, writable: bool) -> Option<placeholder::Calls> {
+    let denied = error.kind() == io::ErrorKind::PermissionDenied;
+    placeholder::calls().filter(|_| denied && !writable)
 }
 
 /// Map `file`, which has `file_len` bytes, with address space for
@@ -517,6 +752,37 @@ pub(crate) fn check_growable(file: &File, _writable: bool) -> io::Result<()> {
 /// until [`GrowView::extend`]. The view is released with
 /// [`GrowView::unmap`].
 pub(crate) unsafe fn map_growable(
+    file: &File,
+    writable: bool,
+    file_len: usize,
+    capacity: usize,
+) -> io::Result<(NonNull<u8>, GrowView)> {
+    // SAFETY: the caller's contract is the same.
+    match unsafe { map_extendable(file, writable, file_len, capacity) } {
+        Err(error) => {
+            let Some(calls) = stretches_instead(&error, writable) else {
+                return Err(error);
+            };
+            // SAFETY: a non-zero multiple of the page size, and
+            // `file_len <= capacity` (caller contract).
+            let views = unsafe {
+                let mut views = Stretches::reserve(calls, capacity)?;
+                views.extend(file, file_len)?;
+                views
+            };
+            match NonNull::new(views.base) {
+                Some(base) => Ok((base, GrowView::Stretches(views))),
+                None => Err(io::Error::other("the system returned a null view")),
+            }
+        }
+        done => done,
+    }
+}
+
+/// # Safety
+///
+/// As for [`map_growable`].
+unsafe fn map_extendable(
     file: &File,
     writable: bool,
     file_len: usize,
@@ -565,7 +831,7 @@ pub(crate) unsafe fn map_growable(
         )
     })?;
     match NonNull::new(base.cast::<u8>()) {
-        Some(base) => Ok((base, GrowView { section })),
+        Some(base) => Ok((base, GrowView::Section(section))),
         None => Err(io::Error::other("the system returned a null view")),
     }
 }
@@ -576,13 +842,24 @@ fn section_size(len: usize) -> io::Result<i64> {
 
 impl GrowView {
     /// Make the first `file_len` bytes accessible.
-    pub(crate) fn extend(&self, file_len: usize) -> io::Result<()> {
-        let mut size = section_size(file_len)?;
-        // SAFETY: the live section this value owns and a valid place for the
-        // size. Extending makes more of the view accessible and changes
-        // nothing about the part that already is. The file already has this
-        // length, so it is not changed either.
-        nt::check(unsafe { nt::NtExtendSection(self.section.0, &mut size) })
+    ///
+    /// # Safety
+    ///
+    /// `file` is the file of this view and has that many bytes, which are at
+    /// most its capacity.
+    pub(crate) unsafe fn extend(&mut self, file: &File, file_len: usize) -> io::Result<()> {
+        match self {
+            Self::Section(section) => {
+                let mut size = section_size(file_len)?;
+                // SAFETY: the live section this value owns and a valid place
+                // for the size. Extending makes more of the view accessible
+                // and changes nothing about the part that already is. The
+                // file already has this length, so it is not changed either.
+                nt::check(unsafe { nt::NtExtendSection(section.0, &mut size) })
+            }
+            // SAFETY: the caller's contract.
+            Self::Stretches(views) => unsafe { views.extend(file, file_len) },
+        }
     }
 
     /// # Safety
@@ -590,8 +867,14 @@ impl GrowView {
     /// `base` belongs to this view, and no reference into it outlives this
     /// call.
     pub(crate) unsafe fn unmap(self, base: NonNull<u8>, _capacity: usize) {
-        // SAFETY: the caller's contract. The section closes afterwards.
-        unsafe { UnmapViewOfFile(base.as_ptr().cast::<c_void>().cast_const()) };
+        match self {
+            Self::Section(_section) => {
+                // SAFETY: the caller's contract. The section closes
+                // afterwards.
+                unsafe { UnmapViewOfFile(base.as_ptr().cast::<c_void>().cast_const()) };
+            }
+            Self::Stretches(views) => drop(views),
+        }
     }
 }
 
@@ -767,4 +1050,44 @@ pub(crate) unsafe fn unmap(base: *mut u8, _map_len: usize, _backing: &Backing) {
     // address MapViewOfFile returned, which is what UnmapViewOfFile
     // requires; the whole view is released.
     unsafe { UnmapViewOfFile(base.cast::<c_void>().cast_const()) };
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// A view that cannot be made leaves the ones before it alone, and the
+    /// next attempt works.
+    #[test]
+    fn a_failed_stretch_can_be_repeated() {
+        let mut file = tempfile::tempfile().expect("file");
+        let page = page_size().expect("page");
+        let calls = placeholder::calls().expect("Windows 10 1803 or later");
+        file.write_all(&[1; 10]).expect("write");
+        for capacity in [3 * page, 8 * page] {
+            // SAFETY: a multiple of the page size. The lengths are at most
+            // the capacity, and only bytes that the file has are read.
+            unsafe {
+                let mut views = Stretches::reserve(calls, capacity).expect("reserve");
+                // Longer than the file, which the system refuses. Before
+                // the first view and after one.
+                views.extend(&file, 3 * page).expect_err("too long");
+                assert_eq!(views.mapped(), 0);
+                views.extend(&file, 10).expect("first");
+                views.extend(&file, 3 * page).expect_err("too long");
+                assert_eq!(views.mapped(), page);
+                assert_eq!(views.base.add(9).read(), 1);
+
+                let mut longer = file.try_clone().expect("clone");
+                longer.write_all(&vec![2; 3 * page - 10]).expect("write");
+                views.extend(&file, 3 * page).expect("second");
+                assert_eq!(views.base.add(9).read(), 1);
+                assert_eq!(views.base.add(10).read(), 2);
+                assert_eq!(views.base.add(3 * page - 1).read(), 2);
+            }
+            file.set_len(10).expect("shorten, nothing is mapped");
+            std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0)).expect("seek");
+        }
+    }
 }

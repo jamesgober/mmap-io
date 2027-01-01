@@ -128,14 +128,7 @@ fn a_read_only_file() {
         // SAFETY: a private file that nothing changes.
         let error = unsafe { GrowMmap::map_mut(&file, MIB) }.expect_err("map_mut");
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
-        // SAFETY: as above.
-        let read = unsafe { GrowMmap::map(&file, MIB) };
-        if cfg!(windows) {
-            let error = read.expect_err("cannot grow on Windows");
-            assert_eq!(error.kind(), ErrorKind::PermissionDenied);
-        } else {
-            assert_eq!(&read.expect("map")[..], content);
-        }
+        assert_eq!(&map(&file, MIB)[..], content);
         // Checking changed nothing.
         assert_eq!(std::fs::read(&path).expect("read"), content);
     }
@@ -155,8 +148,61 @@ fn a_write_only_file_is_refused() {
     assert_eq!(error.kind(), ErrorKind::PermissionDenied);
 }
 
-/// The right to append is not enough on Windows, and an empty file must give
-/// that answer as well.
+/// The right to read is enough to follow a file, at one address, whatever
+/// the lengths are. On Windows each new stretch of pages is a view of its
+/// own there, so the seams matter.
+#[test]
+fn a_read_only_handle_follows_the_file() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("f");
+    let page = mem::page_size().expect("page");
+    for start in [0, 1, page - 1, page, page + 1, 100_000] {
+        let mut file = File::create(&path).expect("create");
+        append(&mut file, 0, start);
+        let map = map(&File::open(&path).expect("open"), 4 * MIB);
+        let first = &map[..];
+        let (mut len, mut address) = (start, None);
+        let steps = [1, page - 1, page, 1, 65_536, 7, 3 * page + 5, 70_001];
+        for count in steps.into_iter().cycle().take(60) {
+            append(&mut file, len, count);
+            len += count;
+            assert_eq!(map.refresh().expect("refresh"), len);
+            assert_eq!(*address.get_or_insert(map.as_ptr()), map.as_ptr());
+            assert!(map.iter().enumerate().all(|(i, b)| *b == byte(i)));
+        }
+        assert_eq!(first.len(), start);
+        assert!(first.iter().enumerate().all(|(i, b)| *b == byte(i)));
+    }
+    // Nothing holds the file any more.
+    std::fs::remove_file(&path).expect("remove");
+    std::fs::write(&path, b"new").expect("write");
+}
+
+/// The last page of the capacity can be used as well, and a file that grows
+/// past it leaves the mapping as it was.
+#[test]
+fn a_read_only_handle_up_to_the_capacity() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("f");
+    let page = mem::page_size().expect("page");
+    for start in [0, 10, page] {
+        let mut file = File::create(&path).expect("create");
+        append(&mut file, 0, start);
+        let map = map(&File::open(&path).expect("open"), 4 * page);
+        append(&mut file, start, 3 * page + 1 - start);
+        assert_eq!(map.refresh().expect("refresh"), 3 * page + 1);
+        append(&mut file, 3 * page + 1, page - 1);
+        assert_eq!(map.refresh().expect("refresh"), 4 * page);
+        append(&mut file, 4 * page, 1);
+        let error = map.refresh().expect_err("longer than the capacity");
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(map.iter().enumerate().all(|(i, b)| *b == byte(i)));
+        assert_eq!(map.len(), 4 * page);
+    }
+}
+
+/// The right to append is not enough to extend a view on Windows, but it
+/// includes the right to read.
 #[test]
 fn a_file_opened_for_appending() {
     let dir = tempfile::tempdir().expect("dir");
@@ -168,17 +214,10 @@ fn a_file_opened_for_appending() {
             .append(true)
             .open(&path)
             .expect("open");
-        // SAFETY: a private file that only grows.
-        let map = unsafe { GrowMmap::map(&file, MIB) };
-        if cfg!(windows) {
-            let error = map.expect_err("cannot grow on Windows");
-            assert_eq!(error.kind(), ErrorKind::PermissionDenied);
-        } else {
-            let map = map.expect("map");
-            file.write_all(b"more").expect("append");
-            assert_eq!(map.refresh().expect("refresh"), content.len() + 4);
-            assert!(map.ends_with(b"more"));
-        }
+        let map = map(&file, MIB);
+        file.write_all(b"more").expect("append");
+        assert_eq!(map.refresh().expect("refresh"), content.len() + 4);
+        assert!(map.ends_with(b"more"));
     }
 }
 
@@ -223,7 +262,22 @@ fn the_mapping_keeps_the_file_usable_after_it_is_closed() {
 fn readers_go_on_while_it_grows() {
     let mut file = tempfile::tempfile().expect("file");
     append(&mut file, 0, 1000);
-    let (map, done) = (map(&file, 32 * MIB), AtomicBool::new(false));
+    let map = map(&file, 32 * MIB);
+    read_while_it_grows(file, &map);
+}
+
+#[test]
+fn readers_go_on_while_it_grows_through_a_read_only_handle() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("f");
+    let mut file = File::create(&path).expect("create");
+    append(&mut file, 0, 1000);
+    let map = map(&File::open(&path).expect("open"), 32 * MIB);
+    read_while_it_grows(file, &map);
+}
+
+fn read_while_it_grows(mut file: File, map: &GrowMmap) {
+    let done = AtomicBool::new(false);
     let end = 2 * MIB;
     std::thread::scope(|s| {
         for _ in 0..3 {
@@ -253,4 +307,24 @@ fn readers_go_on_while_it_grows() {
         }
         done.store(true, Ordering::Relaxed);
     });
+}
+
+/// All of them together would be more than a process can have.
+#[cfg(all(windows, target_pointer_width = "64"))]
+#[test]
+fn dropping_gives_the_address_space_back() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("f");
+    let mut file = File::create(&path).expect("create");
+    append(&mut file, 0, 10);
+    let read = File::open(&path).expect("open");
+    let write = OpenOptions::new().read(true).write(true).open(&path);
+    let write = write.expect("open");
+    let mut len = 10;
+    for i in 0..300 {
+        let map = map(if i % 2 == 0 { &read } else { &write }, 1 << 40);
+        append(&mut file, len, 5000);
+        len += 5000;
+        assert_eq!(map.refresh().expect("refresh"), len);
+    }
 }
