@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
-- The 1.4.2 notes said that `as_slice` on read-only mappings costs what `memmap2` costs. That held in the program it was measured with. In other programs, [mmap-bench](https://github.com/jamesgober/mmap-bench) among them, it is up to 1.8 times as slow, which is a fraction of a nanosecond per call. The notes now say so. They also say that the comparison for small writes is with `memmap2` behind a lock: writing through an exclusive `&mut MmapMut` takes no lock and is much faster (26 times for 8 bytes in mmap-bench).
+- The 1.4.2 notes said that `as_slice` on read-only mappings costs what `memmap2` costs. That held in the program it was measured with. In other programs, [mmap-bench](https://github.com/jamesgober/mmap-bench) among them, it is up to 1.8 times as slow, which is a fraction of a nanosecond per call. The notes now say so. They also say that the comparison for small writes is with `memmap2` behind a lock: writing through an exclusive `&mut MmapMut` takes no lock and is much faster (26 times for 8 bytes in mmap-bench). For many small writes, `as_slice_mut` takes the lock once for all of them and ties with `memmap2` there.
 
 ## [1.5.0] - 2026-12-31
 
