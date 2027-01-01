@@ -38,7 +38,7 @@ impl Volume {
         fs::create_dir(&mount).expect("mount point");
         hdiutil(
             &[
-                "create", "-size", "64m", "-fs", "APFS", "-volname", "mmap-io",
+                "create", "-ov", "-size", "64m", "-fs", "APFS", "-volname", "mmap-io",
             ],
             &image,
         );
@@ -69,15 +69,26 @@ impl Drop for Volume {
     }
 }
 
+/// Sometimes macOS fails to create a disk image. That says nothing about the
+/// crate, so it is tried again, and every error is shown.
 fn hdiutil(args: &[&str], image: &Path) {
-    let status = Command::new("hdiutil")
-        .arg(args[0])
-        .arg("-quiet")
-        .args(&args[1..])
-        .arg(image)
-        .status()
-        .expect("run hdiutil");
-    assert!(status.success(), "hdiutil {args:?}: {status}");
+    for attempt in 1..=5 {
+        let output = Command::new("hdiutil")
+            .args(args)
+            .arg(image)
+            .output()
+            .expect("run hdiutil");
+        if output.status.success() {
+            return;
+        }
+        let error = String::from_utf8_lossy(&output.stderr);
+        eprintln!(
+            "hdiutil {args:?}, attempt {attempt}: {}: {error}",
+            output.status
+        );
+        std::thread::sleep(std::time::Duration::from_secs(attempt));
+    }
+    panic!("hdiutil {args:?} failed five times");
 }
 
 fn write_every_page(map: &MemoryMappedFile) {
