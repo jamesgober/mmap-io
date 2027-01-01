@@ -425,6 +425,21 @@ impl Mapping {
         unsafe { os::exclude(self.base(), self.os_len, from) }
     }
 
+    fn prefer_huge_pages(&self) -> io::Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        // Memory on reserved huge pages has them already, and the kernel
+        // refuses the hint there.
+        #[cfg(unix)]
+        if self.backing.hint_unit().is_some() {
+            return Ok(());
+        }
+        // SAFETY: `len > 0`, so `base()` / `os_len` describe exactly the
+        // live OS mapping this value owns.
+        unsafe { os::prefer_huge_pages(self.base(), self.os_len) }
+    }
+
     /// Change the protection of the whole OS mapping. Takes `self` by
     /// value, so no borrow of the bytes can be alive. On error the
     /// mapping is dropped (unmapped) and the error returned.
@@ -584,8 +599,10 @@ impl MmapOptions {
     /// Huge pages must be reserved by the administrator
     /// (`vm.nr_hugepages`); without them `map_anon` fails with the OS
     /// error (usually `ENOMEM`) and does not fall back. Try
-    /// again without this option if normal pages will do. Ignored for file mappings and on other platforms (Windows
-    /// large pages need `SeLockMemoryPrivilege` and are not used).
+    /// again without this option if normal pages will do, perhaps with
+    /// [`MmapMut::prefer_huge_pages`], which needs no reserved pages.
+    /// Ignored for file mappings and on other platforms (Windows large
+    /// pages need `SeLockMemoryPrivilege` and are not used).
     ///
     /// # Example
     ///
@@ -1520,6 +1537,39 @@ impl MmapMut {
     /// ```
     pub fn exclude_from_dumps(&self) -> io::Result<()> {
         self.map.exclude(Exclude::Dumps)
+    }
+
+    /// Let Linux use huge pages (usually 2 MiB) for this memory where it can.
+    /// Large buffers that are read all over then need fewer address lookups.
+    ///
+    /// Unlike [`MmapOptions::huge`] this needs no reserved pages and no
+    /// rights, and it is only a hint: memory that gets no huge page works as
+    /// before. Call it before the first write, because pages that are in use
+    /// already stay small at first. Only whole, aligned blocks can become
+    /// huge, so it does nothing for a mapping smaller than that.
+    ///
+    /// The cost: the first write into a block clears all of it, and the
+    /// block takes its full size in memory.
+    ///
+    /// Meant for anonymous memory. Most file systems ignore it.
+    ///
+    /// # Errors
+    ///
+    /// - `Unsupported` where there is no such hint: everywhere but on Linux
+    ///   and Android, and on kernels built without it.
+    /// - The OS error.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// let mut buffers = mmap_lib::MmapMut::map_anon(64 << 20)?;
+    /// // Only a hint, so an error can be ignored.
+    /// let _ = buffers.prefer_huge_pages();
+    /// buffers[0] = 1;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn prefer_huge_pages(&self) -> io::Result<()> {
+        self.map.prefer_huge_pages()
     }
 }
 

@@ -240,6 +240,7 @@ jobs:
         run: |
           cargo test --all-features --test hugetlb -- --nocapture --test-threads=1 2>&1 | tee hugetlb.log
           grep -Eq "test result: ok. [1-9][0-9]* passed" hugetlb.log
+          cargo test -p mmap-lib --test private_memory huge -- --nocapture
           if grep -q "skipped" hugetlb.log; then
             echo "an explicit huge-page test was skipped" >&2
             exit 1

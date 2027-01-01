@@ -93,6 +93,15 @@ pub(crate) unsafe fn exclude(_base: *mut u8, _os_len: usize, _from: Exclude) -> 
     Err(unsupported())
 }
 
+/// Never reached: no non-empty mapping exists on this target.
+///
+/// # Safety
+///
+/// Trivially safe; `unsafe` only to match the other backends.
+pub(crate) unsafe fn prefer_huge_pages(_base: *mut u8, _os_len: usize) -> io::Result<()> {
+    Err(unsupported())
+}
+
 /// Always fails with `Unsupported`.
 pub(crate) fn sync(_file: &File) -> io::Result<()> {
     Err(unsupported())
