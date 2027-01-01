@@ -46,6 +46,20 @@
 //! `R`, setting `B` again so the next writer scans), lets readers in, and
 //! retries after a grace period.
 //!
+//! **Turns.** A thread that lets go of the lock and takes it again at once
+//! is much faster than a parked one wakes up, so without help a waiting
+//! thread gets in only by luck. A thread that has waited for
+//! `STARVED_AFTER` sets `F`, and keeps setting it until it has the lock.
+//! While `F` is set, writers that have not waited that long themselves hold
+//! off. `F` outlives the release of `X`; the thread that set it clears it
+//! when it takes the lock or gives up. With several such threads, one may
+//! clear the `F` of another, which sets it again after its next park.
+//!
+//! No one holds off without end: a writer that has done so for
+//! `STARVED_AFTER` gets a turn too. So a thread that is slow to wake up can
+//! be overtaken again, but it cannot stop the others. `F` never lets anyone
+//! in by itself, so it cannot break the invariant above.
+//!
 //! Waiting spins briefly, yields, then parks with a timeout. The `P` bit
 //! tells the releasing side that someone may be parked; a wakeup that is
 //! missed anyway costs at most one park timeout, never a hang.
@@ -70,8 +84,10 @@ const B: u32 = 1 << 29;
 const R: u32 = 1 << 28;
 /// Someone may be parked on this lock.
 const P: u32 = 1 << 27;
+/// First: a thread that has waited long goes next; new writers hold off.
+const F: u32 = 1 << 26;
 /// Readers counted in the word (slow readers and downgraded writers).
-const COUNT: u32 = P - 1;
+const COUNT: u32 = F - 1;
 
 /// Reader slots per lock. Four under loom keeps the models small.
 const SLOTS: usize = if cfg!(mmap_io_loom) { 4 } else { 64 };
@@ -101,6 +117,18 @@ const GRACE_STEPS: u32 = 22;
 const GRACE_STEPS: u32 = 2;
 #[cfg(not(mmap_io_loom))]
 const PARK_TIMEOUT: std::time::Duration = std::time::Duration::from_micros(200);
+/// A thread that has been yielding and parking for this long asks for its
+/// turn. Yields count: on a busy machine each can take milliseconds.
+/// Shorter waits cost more when many threads write at once.
+#[cfg(not(mmap_io_loom))]
+const STARVED_AFTER: std::time::Duration = std::time::Duration::from_millis(1);
+/// Wait steps that only spin; then come yields, then parks.
+#[cfg(not(mmap_io_loom))]
+const SPINS: u32 = 10;
+/// Under loom, which has no time: after this many steps. With 2, no model
+/// gets so far that a thread asks for its turn.
+#[cfg(mmap_io_loom)]
+const STARVED_STEPS: u32 = 1;
 
 /// The reader-writer handshake (a Dekker pattern): a reader publishes
 /// its slot and then loads the word; a writer takes the word and then
@@ -259,7 +287,7 @@ impl<T> MapLock<T> {
             if v & blocking != 0 {
                 return None;
             }
-            if self.try_count_reader(v) {
+            if self.try_count_reader(v, 0) {
                 return Some(self.read_guard(SLOTS));
             }
         }
@@ -298,7 +326,7 @@ impl<T> MapLock<T> {
     /// Exclusive access if it is available without waiting for anyone.
     pub(crate) fn try_write(&self) -> Option<WriteGuard<'_, T>> {
         let v = self.word.0.load(Ordering::Relaxed);
-        if v & (X | R | COUNT) != 0 {
+        if v & (X | R | F | COUNT) != 0 {
             return None;
         }
         if v & B == 0 {
@@ -330,7 +358,7 @@ impl<T> MapLock<T> {
                 }
                 match self.word.0.compare_exchange_weak(
                     v,
-                    X | (v & P),
+                    X | (v & (P | F)),
                     Ordering::Acquire,
                     Ordering::Relaxed,
                 ) {
@@ -390,20 +418,24 @@ impl<T> MapLock<T> {
         loop {
             let v = self.word.0.load(Ordering::Relaxed);
             if v & blocking == 0 {
-                if self.try_count_reader(v) {
+                if self.try_count_reader(v, wait.turn()) {
                     return Some(self.read_guard(SLOTS));
                 }
                 continue;
             }
             if cancelled() {
+                if wait.turn() != 0 {
+                    self.word.0.fetch_and(!F, Ordering::Relaxed);
+                }
                 return None;
             }
             wait.wait(self, Key::Readers, |v| v & blocking != 0);
         }
     }
 
-    /// Count a reader in the word if it still holds `v`. Turns the bias
-    /// back on when the inhibit time has passed.
+    /// Count a reader in the word if it still holds `v`, and clear `turn`
+    /// (see [`Waiter::turn`]). Turns the bias back on when the inhibit time
+    /// has passed.
     ///
     /// The bias comes on in the same RMW that counts the reader. Set in a
     /// second step, `B` could land after another thread had turned the
@@ -411,7 +443,7 @@ impl<T> MapLock<T> {
     /// together, a nested reader in a slot the writer has already
     /// scanned, and the writer taking `X` over it.
     #[inline]
-    fn try_count_reader(&self, v: u32) -> bool {
+    fn try_count_reader(&self, v: u32, turn: u32) -> bool {
         assert!(
             v & COUNT != COUNT,
             "mmap-io: too many readers of one mapping"
@@ -426,7 +458,12 @@ impl<T> MapLock<T> {
         };
         self.word
             .0
-            .compare_exchange_weak(v, (v + 1) | bias, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange_weak(
+                v,
+                ((v + 1) | bias) & !turn,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
             .is_ok()
     }
 
@@ -437,20 +474,31 @@ impl<T> MapLock<T> {
     fn take_exclusive(&self, wait: &mut Waiter) -> bool {
         loop {
             let v = self.word.0.load(Ordering::Relaxed);
-            if v & (X | R | B | COUNT) == 0 {
+            if v & (X | R) != 0 {
+                // Another writer holds the lock or is revoking.
+                wait.wait(self, Key::Writer, |v| v & (X | R) != 0);
+                continue;
+            }
+            // Someone else's turn. Not with `W` set: then a writer that got
+            // past this is waiting for the readers, and they wait for it.
+            if v & (F | W) == F && wait.turn() == 0 {
+                wait.wait(self, Key::Writer, |v| v & (F | W | X | R) == F);
+                continue;
+            }
+            if v & (B | COUNT) == 0 {
                 if self
                     .word
                     .0
-                    .compare_exchange_weak(v, X | (v & P), hs::TAKE, Ordering::Relaxed)
+                    .compare_exchange_weak(
+                        v,
+                        X | (v & (P | F) & !wait.turn()),
+                        hs::TAKE,
+                        Ordering::Relaxed,
+                    )
                     .is_ok()
                 {
                     return true;
                 }
-                continue;
-            }
-            if v & (X | R) != 0 {
-                // Another writer holds the lock or is revoking.
-                wait.wait(self, Key::Writer, |v| v & (X | R) != 0);
                 continue;
             }
             if !wait.in_grace() {
@@ -509,7 +557,12 @@ impl<T> MapLock<T> {
                 if self
                     .word
                     .0
-                    .compare_exchange_weak(v, X | (v & P), Ordering::Acquire, Ordering::Relaxed)
+                    .compare_exchange_weak(
+                        v,
+                        X | (v & (P | F) & !wait.turn()),
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    )
                     .is_ok()
                 {
                     self.inhibit_bias(t0, t1);
@@ -546,12 +599,21 @@ impl<T> MapLock<T> {
         self.wake_all();
     }
 
-    /// Release `X` and wake whoever is parked. The swap clears `P`
-    /// itself, so it wakes directly: `wake_parked` would find `P` clear
-    /// and wake no one, leaving parked threads to their park timeout.
+    /// Release `X` and wake whoever is parked. This clears `P` itself, so it
+    /// wakes directly: `wake_parked` would find `P` clear and wake no one,
+    /// leaving parked threads to their park timeout.
+    ///
+    /// `F` stays, which keeps this thread from taking the lock again before
+    /// the one whose turn it is. An `F` that arrives between the load and
+    /// the swap is lost; its thread is woken and sets it again if it has to
+    /// park once more.
     #[inline]
     fn release_exclusive(&self) {
-        let old = self.word.0.swap(0, Ordering::Release);
+        let old = if self.word.0.load(Ordering::Relaxed) & F == 0 {
+            self.word.0.swap(0, Ordering::Release)
+        } else {
+            self.word.0.fetch_and(F, Ordering::Release)
+        };
         if old & P != 0 {
             self.wake_all();
         }
@@ -668,7 +730,7 @@ impl<'a, T> WriteGuard<'a, T> {
     pub(crate) fn downgrade(this: Self) -> ReadGuard<'a, T> {
         let lock = this.lock;
         std::mem::forget(this);
-        // `X` becomes one counted reader; `W` and `P` stay as they are
+        // `X` becomes one counted reader; `W`, `P` and `F` stay as they are
         // (`B` is clear while `X` is held).
         let old = lock.word.0.fetch_sub(X - 1, Ordering::Release);
         if old & P != 0 {
@@ -776,6 +838,11 @@ struct Waiter {
     phase: u32,
     /// The writer has stepped back at least once.
     retreated: bool,
+    /// `F` once this thread has waited so long that it gets its turn.
+    turn: u32,
+    /// When it first yielded.
+    #[cfg(not(mmap_io_loom))]
+    since: Option<std::time::Instant>,
     /// Steps in total (loom's no-progress check).
     #[cfg(mmap_io_loom)]
     total: u32,
@@ -786,8 +853,31 @@ impl Waiter {
         Self {
             phase: 0,
             retreated: false,
+            turn: 0,
+            #[cfg(not(mmap_io_loom))]
+            since: None,
             #[cfg(mmap_io_loom)]
             total: 0,
+        }
+    }
+
+    /// `F` if this thread has waited long enough to go first, else 0.
+    fn turn(&self) -> u32 {
+        self.turn
+    }
+
+    /// Ask for a turn if this thread has waited long enough. Spinning is
+    /// too short to count.
+    #[cfg(not(mmap_io_loom))]
+    fn count_time<T>(&mut self, lock: &MapLock<T>) {
+        if self.phase < SPINS {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let since = *self.since.get_or_insert(now);
+        if now.duration_since(since) >= STARVED_AFTER {
+            self.turn = F;
+            lock.word.0.fetch_or(F, Ordering::Relaxed);
         }
     }
 
@@ -810,9 +900,15 @@ impl Waiter {
     /// Wait a little while `blocked(word)` holds.
     #[cfg(not(mmap_io_loom))]
     fn wait<T>(&mut self, lock: &MapLock<T>, key: Key, blocked: impl Fn(u32) -> bool) {
-        if self.quick_step() {
-            return;
+        self.count_time(lock);
+        if !self.quick_step() {
+            Self::park(lock, key, || blocked(lock.word.0.load(Ordering::Relaxed)));
         }
+    }
+
+    /// Park until woken, but not for long, unless `blocked` is false by now.
+    #[cfg(not(mmap_io_loom))]
+    fn park<T>(lock: &MapLock<T>, key: Key, blocked: impl Fn() -> bool) {
         lock.word.0.fetch_or(P, Ordering::Relaxed);
         let deadline = std::time::Instant::now() + PARK_TIMEOUT;
         // SAFETY: the key is an address inside `lock`, used only by this
@@ -821,7 +917,7 @@ impl Waiter {
         unsafe {
             parking_lot_core::park(
                 key.of(lock),
-                || blocked(lock.word.0.load(Ordering::Relaxed)),
+                blocked,
                 || {},
                 |_, _| {},
                 parking_lot_core::DEFAULT_PARK_TOKEN,
@@ -833,21 +929,11 @@ impl Waiter {
     /// Wait a little while slot `i` is taken (a writer's scan).
     #[cfg(not(mmap_io_loom))]
     fn wait_slot<T>(&mut self, lock: &MapLock<T>, i: usize) {
-        if self.quick_step() {
-            return;
-        }
-        lock.word.0.fetch_or(P, Ordering::Relaxed);
-        let deadline = std::time::Instant::now() + PARK_TIMEOUT;
-        // SAFETY: as in `wait`.
-        unsafe {
-            parking_lot_core::park(
-                Key::Writer.of(lock),
-                || lock.slots[i].0.load(Ordering::Relaxed) != 0,
-                || {},
-                |_, _| {},
-                parking_lot_core::DEFAULT_PARK_TOKEN,
-                Some(deadline),
-            );
+        self.count_time(lock);
+        if !self.quick_step() {
+            Self::park(lock, Key::Writer, || {
+                lock.slots[i].0.load(Ordering::Relaxed) != 0
+            });
         }
     }
 
@@ -855,7 +941,7 @@ impl Waiter {
     #[cfg(not(mmap_io_loom))]
     fn quick_step(&mut self) -> bool {
         self.phase += 1;
-        if self.phase <= 10 {
+        if self.phase <= SPINS {
             for _ in 0..(1u32 << self.phase.min(6)) {
                 std::hint::spin_loop();
             }
@@ -869,13 +955,23 @@ impl Waiter {
     }
 
     #[cfg(mmap_io_loom)]
-    fn wait<T>(&mut self, _: &MapLock<T>, _: Key, _: impl Fn(u32) -> bool) {
+    fn wait<T>(&mut self, lock: &MapLock<T>, _: Key, _: impl Fn(u32) -> bool) {
+        self.ask_for_turn(lock);
         self.snooze();
     }
 
     #[cfg(mmap_io_loom)]
-    fn wait_slot<T>(&mut self, _: &MapLock<T>, _: usize) {
+    fn wait_slot<T>(&mut self, lock: &MapLock<T>, _: usize) {
+        self.ask_for_turn(lock);
         self.snooze();
+    }
+
+    #[cfg(mmap_io_loom)]
+    fn ask_for_turn<T>(&mut self, lock: &MapLock<T>) {
+        if self.total >= STARVED_STEPS {
+            self.turn = F;
+            lock.word.0.fetch_or(F, Ordering::Relaxed);
+        }
     }
 
     /// Under loom: yield; after 50 waits stop exploring this execution;
@@ -1177,6 +1273,56 @@ mod tests {
         );
     }
 
+    /// One thread writes all the time and holds the lock for 5 ms each
+    /// time. How often does it get the lock while `wait` waits for it once?
+    /// The median of 41 tries.
+    fn overtaken(wait: impl Fn(&MapLock<u64>)) -> u64 {
+        let lock = Arc::new(MapLock::new(0u64));
+        let stop = Arc::new(AtomicBool::new(false));
+        let busy = {
+            let (lock, stop) = (Arc::clone(&lock), Arc::clone(&stop));
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let mut g = lock.write();
+                    g.add_written(1);
+                    *g += 1;
+                    let held = Instant::now();
+                    while held.elapsed() < Duration::from_millis(5) {
+                        std::hint::spin_loop();
+                    }
+                }
+            })
+        };
+        let mut counts: Vec<u64> = (0..41)
+            .map(|_| {
+                thread::sleep(Duration::from_millis(3));
+                let before = lock.written();
+                wait(&lock);
+                lock.written() - before
+            })
+            .collect();
+        stop.store(true, Ordering::Relaxed);
+        busy.join().expect("busy writer");
+        counts.sort_unstable();
+        counts[counts.len() / 2]
+    }
+
+    /// A thread that writes all the time must let a waiting reader in after
+    /// about a millisecond, and not when the reader gets lucky.
+    #[cfg_attr(miri, ignore = "timing-based")]
+    #[test]
+    fn a_busy_writer_lets_a_waiting_reader_in() {
+        let n = overtaken(|lock| drop(lock.read()));
+        assert!(n <= 3, "the writer went first {n} times");
+    }
+
+    #[cfg_attr(miri, ignore = "timing-based")]
+    #[test]
+    fn a_busy_writer_lets_a_waiting_writer_in() {
+        let n = overtaken(|lock| drop(lock.write()));
+        assert!(n <= 3, "the busy writer went first {n} times");
+    }
+
     #[test]
     fn downgrade_keeps_writers_out_until_the_read_ends() {
         let lock = Arc::new(MapLock::new(1u64));
@@ -1279,6 +1425,67 @@ mod loom_tests {
     fn write(lock: &MapLock<Data>, v: u64) {
         let g = lock.write();
         g.0.with_mut(|p| unsafe { *p = v });
+    }
+
+    /// Nothing is left in the word but the bias and `P`, which a thread
+    /// sets before it finds out that it need not park.
+    fn assert_free(lock: &MapLock<Data>) {
+        let v = lock.word.0.load(Ordering::Relaxed);
+        assert_eq!(v & !(B | P), 0, "left in the word: {v:#x}");
+    }
+
+    /// A writer that takes the lock again at once, and a reader that has to
+    /// wait for its turn. The turn must not be left behind: it would hold
+    /// up every later writer.
+    #[test]
+    fn a_turn_does_not_outlive_its_reader() {
+        loom::model(|| {
+            let lock = new_lock();
+            let l2 = Arc::clone(&lock);
+            let t = thread::spawn(move || {
+                write(&l2, 1);
+                write(&l2, 2);
+            });
+            assert!(read(&lock) <= 2);
+            t.join().unwrap();
+            assert_free(&lock);
+        });
+    }
+
+    /// The same for a waiting writer.
+    #[test]
+    fn a_turn_does_not_outlive_its_writer() {
+        loom::model(|| {
+            let lock = new_lock();
+            let l2 = Arc::clone(&lock);
+            let t = thread::spawn(move || {
+                write(&l2, 1);
+                write(&l2, 2);
+            });
+            write(&lock, 3);
+            t.join().unwrap();
+            assert_free(&lock);
+        });
+    }
+
+    /// Two threads that may both ask for a turn, against one that holds the
+    /// lock: a reader with the bias on and a writer. At most two
+    /// preemptions: with three it does not finish in 25 minutes.
+    #[test]
+    fn two_turns_at_once() {
+        let mut model = loom::model::Builder::new();
+        model.preemption_bound = Some(model.preemption_bound.map_or(2, |n| n.min(2)));
+        model.check(|| {
+            let lock = new_lock();
+            drop(lock.read()); // turns the bias on
+            let (l2, l3) = (Arc::clone(&lock), Arc::clone(&lock));
+            let w = thread::spawn(move || write(&l2, 1));
+            let r = thread::spawn(move || assert!(read(&l3) <= 2));
+            write(&lock, 2);
+            w.join().unwrap();
+            r.join().unwrap();
+            assert_free(&lock);
+        });
     }
 
     /// A reader and a writer, bias off at the start.

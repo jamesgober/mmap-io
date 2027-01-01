@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A thread that writes all the time no longer keeps others out of a mapping.** When a thread let go of the lock of a writable mapping and took it again at once, a waiting reader or writer got in only by luck. With writes that hold the lock for 1 ms, a reader waited 63 / 51 ms in the median and 382 / 319 ms at worst (Windows 11 / Linux in WSL2, AMD Ryzen 9 9950X3D). A thread that has waited for about 1 ms now goes next: 2.6 / 1.7 ms in the median, 7.7 / 6.6 ms at worst. The cost: 16 threads that write 8 bytes each without a pause do 9% / 5% fewer writes per second. One thread writes as fast as before. Affects 1.4.0 to 1.5.0. No API change.
+
 ### Documentation
 
 - The 1.4.2 notes said that `as_slice` on read-only mappings costs what `memmap2` costs. That held in the program it was measured with. In other programs, [mmap-bench](https://github.com/jamesgober/mmap-bench) among them, it is up to 1.8 times as slow, which is a fraction of a nanosecond per call. The notes now say so. They also say that the comparison for small writes is with `memmap2` behind a lock: writing through an exclusive `&mut MmapMut` takes no lock and is much faster (26 times for 8 bytes in mmap-bench). For many small writes, `as_slice_mut` takes the lock once for all of them and ties with `memmap2` there.

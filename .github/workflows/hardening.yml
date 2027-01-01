@@ -77,7 +77,7 @@ jobs:
         run: |
           count=$(cargo test --release --lib loom_tests -- --list | grep -c ': test$')
           echo "$count models"
-          test "$count" -ge 16
+          test "$count" -ge 20
           cargo test --release --lib loom_tests
 
   # A short libFuzzer run per target catches harness rot and shallow
