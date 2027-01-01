@@ -146,6 +146,34 @@ fn flushing_a_mapping_that_was_read_only() {
     file::sync(&f).expect("sync");
 }
 
+#[test]
+fn growing_a_file_keeps_its_content() {
+    let mut f = tempfile::tempfile().expect("file");
+    f.write_all(b"keep").expect("write");
+    file::grow(&f, 1 << 20).expect("grow");
+    assert_eq!(f.metadata().expect("metadata").len(), 1 << 20);
+    assert!(file::grow(&f, 1 << 20).expect("nothing to add"));
+    let error = file::grow(&f, 4).expect_err("shorter");
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+
+    let mut content = Vec::new();
+    f.seek(SeekFrom::Start(0)).expect("seek");
+    f.read_to_end(&mut content).expect("read");
+    assert_eq!(content.len(), 1 << 20);
+    assert_eq!(&content[..4], b"keep");
+    assert!(content[4..].iter().all(|b| *b == 0));
+}
+
+#[test]
+fn growing_a_read_only_file_fails_and_changes_nothing() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("f");
+    std::fs::write(&path, b"data").expect("write");
+    let f = std::fs::File::open(&path).expect("open");
+    assert!(file::grow(&f, 100).is_err());
+    assert_eq!(std::fs::read(&path).expect("read"), b"data");
+}
+
 /// A flush still works when the file the mapping was made from is closed.
 #[test]
 fn flushing_after_the_file_is_closed() {

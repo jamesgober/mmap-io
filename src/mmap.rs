@@ -150,7 +150,7 @@ pub struct Inner {
     #[cfg(feature = "hugepages")]
     pub(crate) huge_pages: bool,
     // Builder `sparse(true)`: `resize` growth does not reserve disk
-    // blocks for the new range (see `crate::prealloc`).
+    // blocks for the new range (see `mmap_lib::file::grow`).
     pub(crate) sparse: bool,
     // Number of live `MemoryMappedFile` handles (clones) of this state.
     // The `EveryMillis` worker holds only a `Weak`, upgraded while it
@@ -250,26 +250,15 @@ fn invalid_input(msg: &'static str) -> MmapIoError {
     MmapIoError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
 }
 
-/// Set `file` to `new_len` bytes and, unless `sparse`, reserve disk
-/// blocks for the bytes past `old_len` (see `crate::prealloc`). On a
-/// failure the file is put back to `old_len`.
+/// Set `file` from `old_len` to `new_len` bytes and, unless `sparse`, reserve
+/// disk space for the new part (see `mmap_lib::file::grow`).
 fn extend_file(file: &File, old_len: u64, new_len: u64, sparse: bool) -> std::io::Result<()> {
-    use crate::prealloc::{reserve, RESERVE_BEFORE_SET_LEN};
-
     if sparse || new_len <= old_len {
         return file.set_len(new_len);
     }
-    let grow = new_len - old_len;
-    let extended = if RESERVE_BEFORE_SET_LEN {
-        reserve(file, old_len, grow).and_then(|_| file.set_len(new_len))
-    } else {
-        file.set_len(new_len)
-            .and_then(|()| reserve(file, old_len, grow).map(|_| ()))
-    };
-    if extended.is_err() {
-        let _ = file.set_len(old_len);
-    }
-    extended
+    // `false` means the file system cannot reserve space and the file stays
+    // sparse, as documented.
+    mmap_lib::file::grow(file, new_len).map(|_| ())
 }
 
 /// A file opened for a new `ReadWrite` mapping, sized and registered,
