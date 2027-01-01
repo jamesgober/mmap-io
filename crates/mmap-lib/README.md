@@ -59,10 +59,11 @@ assert_eq!(&map[..], b"entry 1");
 # Ok(()) }
 ```
 
-On Windows the file must be open for writing for this.
+A file that is open only for reading can be followed as well. On Windows that
+needs version 1803 or later.
 
 Making 64 KiB visible that were just appended to a 256 MiB file takes 4.2 us on
-Windows and 1.5 us on Linux, whatever the size of the file. Unmapping and
+Windows (file open for writing) and 1.5 us on Linux, whatever the size of the file. Unmapping and
 mapping it again with `memmap2` takes about 2,090 and 336 us. (Ryzen 9 9950X3D,
 Windows 11 on NTFS and WSL2 on ext4, all pages of the file in use, medians of
 five rounds of 300 appends, 2027-01-01.)

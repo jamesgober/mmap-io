@@ -453,8 +453,12 @@ pub(crate) unsafe fn map_growable(
 
 impl GrowView {
     /// The file now has `_file_len` bytes: nothing to do.
+    ///
+    /// # Safety
+    ///
+    /// Trivially safe; `unsafe` only to match the other backends.
     #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
-    pub(crate) fn extend(&self, _file_len: usize) -> io::Result<()> {
+    pub(crate) unsafe fn extend(&mut self, _file: &File, _file_len: usize) -> io::Result<()> {
         Ok(())
     }
 

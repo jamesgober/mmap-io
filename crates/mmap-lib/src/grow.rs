@@ -29,12 +29,18 @@ use crate::{os, range, FlushLevel};
 ///
 /// # Platforms
 ///
-/// On Windows the file must be open for writing as well, also for
-/// [`map`](Self::map): the system refuses to grow the mapping of a file
-/// opened only for reading, or for reading and appending. It then also refuses to shorten the file while it is
-/// mapped. The calls behind it (`NtCreateSection`, `NtMapViewOfSection`,
-/// `NtExtendSection`) are exported by every Windows version but are not
-/// part of the documented Win32 interface.
+/// Windows refuses to shorten the file while it is mapped. How it grows
+/// there depends on the handle:
+///
+/// - Open for writing: one view is extended. The calls behind it
+///   (`NtCreateSection`, `NtMapViewOfSection`, `NtExtendSection`) are
+///   exported by every Windows version but are not part of the documented
+///   Win32 interface.
+/// - Open only for reading, or for reading and appending: each `refresh`
+///   that finds new pages adds a view behind the last one. This needs
+///   Windows 10 version 1803 or Windows Server 2019. Each view costs the
+///   system a little memory until the `GrowMmap` is dropped, so refresh when
+///   there is something to read and not after every few bytes.
 ///
 /// # Example
 ///
@@ -75,8 +81,8 @@ pub struct GrowMmap {
 // SAFETY: the view belongs to this value alone and is valid in every
 // thread. `base` and `len` are atomics, `view` is behind a mutex, and `File`
 // is `Send + Sync`. Through `&self` the type hands out `&[u8]` and raw
-// pointers only. `os::GrowView` holds at most a section handle, which any
-// thread may use and close.
+// pointers only. `os::GrowView` holds at most a section handle or the
+// addresses of its views, which any thread may use and release.
 unsafe impl Send for GrowMmap {}
 // SAFETY: as above.
 unsafe impl Sync for GrowMmap {}
@@ -96,9 +102,10 @@ impl GrowMmap {
     ///
     /// - `InvalidInput` if the file is longer than `capacity`, or `capacity`
     ///   exceeds the address space.
-    /// - The OS error, for example `PermissionDenied` on Windows for a file
-    ///   that is not open for writing, or out of memory for a capacity the process may
-    ///   not reserve.
+    /// - The OS error, for example `PermissionDenied` for a file that is not
+    ///   open for reading, or out of memory for a capacity the process may
+    ///   not reserve. On Windows before version 1803 also `PermissionDenied`
+    ///   for a file that is not open for writing.
     /// - `Unsupported` on targets without memory mapping.
     ///
     /// # Example
@@ -228,8 +235,10 @@ impl GrowMmap {
         if new_len == len {
             return Ok(len);
         }
-        match &*view {
-            Some(view) => view.extend(new_len)?,
+        match &mut *view {
+            // SAFETY: the file this view was made of. It has `new_len` bytes,
+            // and that is at most the capacity.
+            Some(view) => unsafe { view.extend(&self.file, new_len)? },
             None => {
                 // SAFETY: `0 < new_len <= capacity`, the capacity is a
                 // multiple of the page size and at most `isize::MAX`, and

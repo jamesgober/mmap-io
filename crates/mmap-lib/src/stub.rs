@@ -188,7 +188,11 @@ pub(crate) unsafe fn map_growable(
 
 impl GrowView {
     /// Never reached.
-    pub(crate) fn extend(&self, _file_len: usize) -> io::Result<()> {
+    ///
+    /// # Safety
+    ///
+    /// Trivially safe; `unsafe` only to match the other backends.
+    pub(crate) unsafe fn extend(&mut self, _file: &File, _file_len: usize) -> io::Result<()> {
         Err(unsupported())
     }
 
