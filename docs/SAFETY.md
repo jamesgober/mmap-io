@@ -360,6 +360,11 @@ The raw tier therefore refuses `DontNeed` on private mappings with
 `InvalidInput`. On shared file mappings it only drops page table
 entries.
 
+**Forks and dumps.** `exclude_from_fork` and `exclude_from_dumps` pass the
+whole OS mapping to `madvise` (`minherit` on macOS and FreeBSD). Neither
+changes the memory for this process. In a child process, memory excluded from
+the fork is not mapped, and touching it is a crash; `fork` itself is `unsafe`.
+
 **Bounds before pointers.** `flush_range` passes the caller's
 `(offset, len)` through `range::flush_span`, which rejects
 `offset > len`, `len > window - offset` and any overflow, and aligns

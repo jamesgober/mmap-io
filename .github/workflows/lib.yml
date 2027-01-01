@@ -144,7 +144,8 @@ jobs:
           grep -q "test result: ok. 1 passed" full-disk.log
           ! grep -q skipped full-disk.log
 
-  # Miri cannot map files. What runs is the arithmetic in src/range.rs.
+  # Miri cannot map files. What runs is the arithmetic in src/range.rs and
+  # pointers into anonymous memory.
   miri:
     name: lib Miri
     runs-on: ubuntu-latest
@@ -160,7 +161,7 @@ jobs:
       - name: Miri
         run: |
           cargo miri setup
-          cargo miri test -p mmap-lib --lib
+          cargo miri test -p mmap-lib --lib --test private_memory
 
   tsan:
     name: lib ThreadSanitizer

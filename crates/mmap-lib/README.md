@@ -82,6 +82,17 @@ is more than you need, `flush_with` takes a level:
   Windows, and the same as `Durable` on Linux.
 - `Start`: write soon, do not wait.
 
+## Memory for buffers
+
+`MmapMut::map_anon` gives zeroed memory that starts at a page boundary, as
+direct I/O needs it. Three calls protect it further:
+
+- `exclude_from_fork`: a child process does not get it. A device that writes
+  into a buffer during a `fork` could otherwise write into the wrong process.
+- `exclude_from_dumps`: it is not in the core dump after a crash. Linux,
+  Android and FreeBSD only; elsewhere it is an error, so you know.
+- `lock`: it is not written to the swap file.
+
 ## Coming from memmap2
 
 `Mmap`, `MmapMut` and `MmapOptions` are named and used as in `memmap2`. What

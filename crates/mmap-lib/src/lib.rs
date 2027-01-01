@@ -168,6 +168,15 @@ pub(crate) enum Protection {
     WriteCopy,
 }
 
+/// What a mapping is kept out of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Exclude {
+    /// The memory of child processes.
+    Fork,
+    /// Core dumps.
+    Dumps,
+}
+
 /// Optional mapping flags set through [`MmapOptions`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct MapFlags {
@@ -262,7 +271,8 @@ impl Mapping {
         // granularity so pointer arithmetic by callers on an empty
         // mapping sees the same alignment as on a real one. Valid for
         // zero-length slices, which is the only way it is used.
-        let ptr = NonNull::new(align as *mut u8).unwrap_or(NonNull::dangling());
+        let ptr = NonNull::new(std::ptr::null_mut::<u8>().wrapping_add(align))
+            .unwrap_or(NonNull::dangling());
         Self {
             ptr,
             len: 0,
@@ -404,6 +414,15 @@ impl Mapping {
         // SAFETY: page-aligned, non-empty range inside this live
         // mapping (`span`), which is `os::lock`'s contract.
         unsafe { os::lock(addr, count, lock) }
+    }
+
+    fn exclude(&self, from: Exclude) -> io::Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        // SAFETY: `len > 0`, so `base()` / `os_len` describe exactly the
+        // live OS mapping this value owns (`os::exclude`'s contract).
+        unsafe { os::exclude(self.base(), self.os_len, from) }
     }
 
     /// Change the protection of the whole OS mapping. Takes `self` by
@@ -1442,6 +1461,65 @@ impl MmapMut {
     /// ```
     pub fn flush_async_range(&self, offset: usize, len: usize) -> io::Result<()> {
         self.map.flush(offset, len, FlushLevel::Start)
+    }
+}
+
+impl MmapMut {
+    /// Keep this memory out of child processes: after a `fork` the child does
+    /// not have it, and touching it there is a crash.
+    ///
+    /// Two uses. Buffers that a device writes to directly (`O_DIRECT`,
+    /// io_uring): a fork in the middle of such a read can send the data to
+    /// the wrong process. And secrets that a child has no business with.
+    ///
+    /// Covers the whole mapping, for as long as it exists.
+    ///
+    /// # Errors
+    ///
+    /// - `Unsupported` where the system cannot do it. Linux, Android, macOS,
+    ///   iOS and FreeBSD can. Windows has no `fork`, so there is nothing to
+    ///   do and this succeeds.
+    /// - The OS error.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// let buffers = mmap_lib::MmapMut::map_anon(1 << 20)?;
+    /// buffers.exclude_from_fork()?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn exclude_from_fork(&self) -> io::Result<()> {
+        self.map.exclude(Exclude::Fork)
+    }
+
+    /// Keep this memory out of the core dump that the system writes when the
+    /// process crashes. For keys, passwords and decrypted data, together with
+    /// [`lock`](Self::lock), which keeps them out of the swap file.
+    ///
+    /// Covers the whole mapping, for as long as it exists. A debugger that
+    /// reads the live process still sees it.
+    ///
+    /// # Errors
+    ///
+    /// - `Unsupported` where the system cannot do it for a part of the
+    ///   memory: everywhere but on Linux, Android and FreeBSD.
+    /// - The OS error.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::io::ErrorKind;
+    ///
+    /// let key = mmap_lib::MmapMut::map_anon(4096)?;
+    /// match key.exclude_from_dumps() {
+    ///     Ok(()) => {}
+    ///     Err(e) if e.kind() == ErrorKind::Unsupported => {} // decide what to do
+    ///     Err(e) => return Err(e),
+    /// }
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn exclude_from_dumps(&self) -> io::Result<()> {
+        self.map.exclude(Exclude::Dumps)
     }
 }
 
