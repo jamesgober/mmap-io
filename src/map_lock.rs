@@ -116,9 +116,9 @@ const GRACE_STEPS: u32 = 2;
 #[cfg(not(mmap_io_loom))]
 const PARK_TIMEOUT: std::time::Duration = std::time::Duration::from_micros(200);
 /// A thread that has been parking for this long asks for its turn.
-/// `parking_lot` hands its locks over in turn about as often.
+/// Shorter waits cost more when many threads write at once.
 #[cfg(not(mmap_io_loom))]
-const STARVED_AFTER: std::time::Duration = std::time::Duration::from_micros(500);
+const STARVED_AFTER: std::time::Duration = std::time::Duration::from_millis(1);
 /// Under loom, which has no time: after this many steps. With 2, no model
 /// gets so far that a thread asks for its turn.
 #[cfg(mmap_io_loom)]
@@ -593,26 +593,21 @@ impl<T> MapLock<T> {
         self.wake_all();
     }
 
-    /// Release `X` and wake whoever is parked.
+    /// Release `X` and wake whoever is parked. This clears `P` itself, so it
+    /// wakes directly: `wake_parked` would find `P` clear and wake no one,
+    /// leaving parked threads to their park timeout.
+    ///
+    /// `F` stays, which keeps this thread from taking the lock again before
+    /// the one whose turn it is. An `F` that arrives between the load and
+    /// the swap is lost; its thread is woken and sets it again if it has to
+    /// park once more.
     #[inline]
     fn release_exclusive(&self) {
-        if self
-            .word
-            .0
-            .compare_exchange(X, 0, Ordering::Release, Ordering::Relaxed)
-            .is_err()
-        {
-            self.release_contended();
-        }
-    }
-
-    /// Everything goes but `F`, which keeps this thread from taking the
-    /// lock again before the one whose turn it is. This clears `P` itself,
-    /// so it wakes directly: `wake_parked` would find `P` clear and wake no
-    /// one, leaving parked threads to their park timeout.
-    #[cold]
-    fn release_contended(&self) {
-        let old = self.word.0.fetch_and(F, Ordering::Release);
+        let old = if self.word.0.load(Ordering::Relaxed) & F == 0 {
+            self.word.0.swap(0, Ordering::Release)
+        } else {
+            self.word.0.fetch_and(F, Ordering::Release)
+        };
         if old & P != 0 {
             self.wake_all();
         }
@@ -1272,7 +1267,7 @@ mod tests {
         );
     }
 
-    /// One thread writes all the time and holds the lock for 1 ms each
+    /// One thread writes all the time and holds the lock for 2 ms each
     /// time. How often does it get the lock while `wait` waits for it once?
     /// The median of 41 tries.
     fn overtaken(wait: impl Fn(&MapLock<u64>)) -> u64 {
@@ -1286,7 +1281,7 @@ mod tests {
                     g.add_written(1);
                     *g += 1;
                     let held = Instant::now();
-                    while held.elapsed() < Duration::from_millis(1) {
+                    while held.elapsed() < Duration::from_millis(2) {
                         std::hint::spin_loop();
                     }
                 }
@@ -1307,7 +1302,7 @@ mod tests {
     }
 
     /// A thread that writes all the time must let a waiting reader in after
-    /// about half a millisecond, and not when the reader gets lucky.
+    /// about a millisecond, and not when the reader gets lucky.
     #[cfg_attr(miri, ignore = "timing-based")]
     #[test]
     fn a_busy_writer_lets_a_waiting_reader_in() {

@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **A thread that writes all the time no longer keeps others out of a mapping.** When a thread let go of the lock of a writable mapping and took it again at once, a waiting reader or writer got in only by luck. With writes that hold the lock for 1 ms, a reader waited 63 ms in the median and 382 ms at worst (Windows 11, AMD Ryzen 9 9950X3D). A thread that has waited for about 0.5 ms now goes next: 1.7 ms in the median, 3.3 ms at worst. Affects 1.4.0 to 1.5.0. No API change.
+- **A thread that writes all the time no longer keeps others out of a mapping.** When a thread let go of the lock of a writable mapping and took it again at once, a waiting reader or writer got in only by luck. With writes that hold the lock for 1 ms, a reader waited 63 / 51 ms in the median and 382 / 319 ms at worst (Windows 11 / Linux in WSL2, AMD Ryzen 9 9950X3D). A thread that has waited for about 1 ms now goes next: 2.6 / 1.7 ms in the median, 7.7 / 6.6 ms at worst. The cost: 16 threads that write 8 bytes each without a pause do 9% / 5% fewer writes per second. One thread writes as fast as before. Affects 1.4.0 to 1.5.0. No API change.
 
 ### Documentation
 
