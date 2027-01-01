@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **The first part of the 2.0 API: reading.** `mmap_io::open(path)` gives an `Mmap`, which is used like a `&[u8]`. `refresh` makes visible what was appended to the file since, through a shared reference, and slices taken before stay valid. Clones share the memory and keep their own length. Its errors are the new `Error` with an `ErrorKind`, the operation, the path and the system's answer. The 1.x types are still here and go away when the 2.0 API is complete.
+- **The first part of the 2.0 API: reading.** `mmap_io::open(path)` gives an `Mmap`, which is used like a `&[u8]`. `refresh` makes visible what was appended to the file since, through a shared reference, and slices taken before stay valid. Clones share the memory and keep their own length. `get::<u32>(offset)` and `get_slice::<f32>(range)` read numbers, or your own types that implement `Plain`, without copying. `owned(range)` gives a slice that keeps the map alive by itself, for other threads. Its errors are the new `Error` with an `ErrorKind`, the operation, the path and the system's answer. The 1.x types are still here and go away when the 2.0 API is complete.
 
 ### Changed
 
