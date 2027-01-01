@@ -6,5 +6,6 @@ First version. The code was the module `mmap_io::raw` of mmap-io 1.5.0.
 
 - `Mmap`, `MmapMut` and `MmapOptions` map files and anonymous memory.
 - `GrowMmap` follows a file that grows, without moving and without touching old slices.
-- `mem` has the same calls by address, for code that keeps its own bookkeeping. `file` has `fsync` and `start_writeback`.
+- `flush` waits for the drive on every system, macOS included. `flush_with` and `FlushLevel` have the faster choices.
+- `mem` has the same calls by address, for code that keeps its own bookkeeping. `file` has `sync` and `start_writeback`.
 - `MmapOptions::assume_file_len` takes a file length you already know.

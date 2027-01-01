@@ -413,15 +413,15 @@ fn flush_rw_inner(
         drop(guard);
         started.and_then(|()| inner.file.sync_data())
     };
-    // `msync` hides a full volume; `fsync`, which needs no guard, does
-    // not (see `mmap_lib::file::fsync`).
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    // On macOS `msync` leaves the data in the drive's cache and hides a
+    // full volume; the BSDs promise no more. syncing the file, which needs no guard, does neither.
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     let result = {
-        let written = guard.flush();
+        let written = guard.flush_with(mmap_lib::FlushLevel::Written);
         drop(guard);
-        written.and_then(|()| mmap_lib::file::fsync(&inner.file))
+        written.and_then(|()| mmap_lib::file::sync(&inner.file))
     };
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", windows)))]
+    #[cfg(target_os = "android")]
     let result = guard.flush();
     if let Err(e) = result {
         inner.flushed.store(flushed_before, Ordering::Release);
@@ -1422,11 +1422,10 @@ impl MemoryMappedFile {
     ///
     /// - **Linux / Unix**: `msync(MS_SYNC)` over the whole mapping.
     ///   On Linux this writes the dirty pages and the metadata needed
-    ///   to read them back (`fdatasync` semantics). On macOS an `fsync`
-    ///   on the file follows since 1.4.0, because `msync` alone returns
-    ///   success when the volume is full and the data was not written.
-    ///   Neither issues `F_FULLFSYNC`, so the drive's own write cache
-    ///   may still hold the data.
+    ///   to read them back (`fdatasync` semantics). On macOS
+    ///   `F_FULLFSYNC` on the file follows since 2.0, which waits for the
+    ///   drive to empty its cache. Before 2.0 the data could still be lost
+    ///   in a power cut there.
     /// - **Windows**: `FlushViewOfFile` followed by `FlushFileBuffers`
     ///   on the file handle, which waits for the data to reach the
     ///   device.
@@ -1436,8 +1435,8 @@ impl MemoryMappedFile {
     /// `msync(MS_SYNC)` does for a shared file mapping there) and on
     /// Windows (`FlushFileBuffers`; `FlushViewOfFile` still runs under
     /// the read lock), so writers are not stalled while the device
-    /// catches up. On macOS and other Unix the read lock is held through
-    /// `msync`, and writers wait for it to finish. Bytes written
+    /// catches up. On macOS and the BSDs the read lock is held through
+    /// `msync`, and writers wait for that part. Bytes written
     /// while the flush runs may or may not be included; they stay
     /// counted in [`pending_bytes`](Self::pending_bytes) either way.
     ///
@@ -1542,9 +1541,10 @@ impl MemoryMappedFile {
     /// - Windows: `FlushViewOfFile` needs the view, so it runs under the
     ///   read guard; `FlushFileBuffers` (`File::sync_data`), which waits
     ///   for the device, runs after the guard is released.
-    /// - macOS and iOS: `msync(MS_SYNC)` under the read guard, then
-    ///   `fsync` on the file without it, which reports a full volume.
-    /// - Other Unix: `msync(MS_SYNC)` under the read guard, as before.
+    /// - macOS, iOS and the BSDs: `msync(MS_SYNC)` under the read guard, then
+    ///   a sync of the file (`F_FULLFSYNC` on macOS) without it, which waits
+    ///   for the drive and reports a full volume.
+    /// - Android: `msync(MS_SYNC)` under the read guard.
     fn flush_rw(&self, lock: &MapLock<RawMmapMut>) -> Result<()> {
         flush_rw_inner(&self.inner, lock, || false).map(|_| ())
     }
@@ -1635,13 +1635,16 @@ impl MemoryMappedFile {
                 {
                     return Err(self.inner.record_flush_error(e.to_string()));
                 }
-                let result = guard.flush_range(start, end - start);
                 // As in `flush_rw_inner`.
-                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
                 let result = {
+                    let written =
+                        guard.flush_range_with(start, end - start, mmap_lib::FlushLevel::Written);
                     drop(guard);
-                    result.and_then(|()| mmap_lib::file::fsync(&self.inner.file))
+                    written.and_then(|()| mmap_lib::file::sync(&self.inner.file))
                 };
+                #[cfg(any(target_os = "linux", target_os = "android", windows))]
+                let result = guard.flush_range(start, end - start);
                 result.map_err(|e| self.inner.record_flush_error(e.to_string()))
             }
         }

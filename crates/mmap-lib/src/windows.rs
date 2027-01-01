@@ -21,7 +21,7 @@ use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 
 use super::range::Layout;
-use super::{Access, FlushMode, MapFlags, Protection};
+use super::{Access, FlushLevel, MapFlags, Protection};
 
 type Handle = *mut c_void;
 type Bool = i32;
@@ -334,10 +334,10 @@ pub(crate) unsafe fn map_anon(
 
 /// Write back `count` bytes starting at `addr`.
 ///
-/// `FlushMode::Async` calls `FlushViewOfFile` only. MSDN: that call
+/// `Start` and `Written` call `FlushViewOfFile` only. MSDN: that call
 /// writes the dirty pages to the file system but "does not flush the
 /// file metadata, and it does not wait to return until the changes are
-/// flushed from the underlying hardware disk cache". `FlushMode::Sync`
+/// flushed from the underlying hardware disk cache". `Durable`
 /// therefore follows it with `FlushFileBuffers` on the duplicated file
 /// handle (via `File::sync_data`), which is what makes the flush
 /// durable.
@@ -351,7 +351,7 @@ pub(crate) unsafe fn flush(
     addr: *mut u8,
     count: usize,
     backing: &Backing,
-    mode: FlushMode,
+    mode: FlushLevel,
 ) -> io::Result<()> {
     match backing {
         Backing::Private => Ok(()),
@@ -369,7 +369,7 @@ pub(crate) unsafe fn flush_shared(
     addr: *mut u8,
     count: usize,
     file: &File,
-    mode: FlushMode,
+    mode: FlushLevel,
 ) -> io::Result<()> {
     // SAFETY: the range lies inside a live view (caller contract) and
     // `count` is non-zero; MSDN documents that a count of zero means "to the
@@ -381,15 +381,15 @@ pub(crate) unsafe fn flush_shared(
         return Err(io::Error::last_os_error());
     }
     match mode {
-        FlushMode::Async => Ok(()),
+        FlushLevel::Start | FlushLevel::Written => Ok(()),
         // `File::sync_data` is `FlushFileBuffers` on Windows.
-        FlushMode::Sync => file.sync_data(),
+        FlushLevel::Durable => file.sync_data(),
     }
 }
 
-/// `FlushFileBuffers`, which is what `File::sync_all` calls here.
-pub(crate) fn fsync(file: &File) -> io::Result<()> {
-    file.sync_all()
+/// `FlushFileBuffers`, which is what `File::sync_data` calls here.
+pub(crate) fn sync(file: &File) -> io::Result<()> {
+    file.sync_data()
 }
 
 /// Length of `file` in bytes. One system call, where `File::metadata` makes

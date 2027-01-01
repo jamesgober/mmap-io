@@ -5,13 +5,13 @@ use std::io;
 
 use crate::os;
 
-/// `fsync` on Unix, `FlushFileBuffers` on Windows.
+/// Wait until the drive has the data of `file` safely. Changes made through a
+/// mapping are included on Linux; elsewhere they have to be flushed first,
+/// with [`FlushLevel::Written`](crate::FlushLevel::Written).
 ///
-/// On macOS this is weaker than [`File::sync_all`]: the data reaches the
-/// drive but may still sit in the drive's own cache. It is as strong as
-/// `msync`, and unlike `msync` it reports that the pages of a mapping could
-/// not be written because the volume is full. Elsewhere it waits for the
-/// drive.
+/// This is [`File::sync_data`], except on macOS, where it also works on file
+/// systems that do not know `F_FULLFSYNC`. There it falls back to `fsync`,
+/// and the data may stay in the drive's cache.
 ///
 /// # Errors
 ///
@@ -22,11 +22,11 @@ use crate::os;
 /// ```
 /// let file = tempfile::tempfile()?;
 /// file.set_len(4096)?;
-/// mmap_lib::file::fsync(&file)?;
+/// mmap_lib::file::sync(&file)?;
 /// # Ok::<(), std::io::Error>(())
 /// ```
-pub fn fsync(file: &File) -> io::Result<()> {
-    os::fsync(file)
+pub fn sync(file: &File) -> io::Result<()> {
+    os::sync(file)
 }
 
 /// Tell the OS to start writing the changed bytes in

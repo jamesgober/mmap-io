@@ -19,7 +19,7 @@ use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::range::Layout;
-use super::{Access, FlushMode, MapFlags, Protection};
+use super::{Access, FlushLevel, MapFlags, Protection};
 
 // glibc and bionic (Android) expose a 64-bit file offset only through
 // the `*64` entry points on 32-bit targets; on 64-bit targets the two
@@ -44,7 +44,13 @@ pub(crate) enum Backing {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     Huge(usize),
     /// `MAP_SHARED` with write access: flush calls `msync`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     Shared,
+    /// As above. Keeps a duplicate of the file, because outside Linux
+    /// `msync` may leave the data in the cache of the drive, and only a call
+    /// on the file gets it out. `None` if the mapping started out read-only.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    Shared(Option<File>),
 }
 
 impl Backing {
@@ -61,7 +67,14 @@ impl Backing {
     /// Called after a read-only `MAP_SHARED` file mapping was made
     /// writable with `mprotect`: from now on flush must call `msync`.
     pub(crate) fn mark_shared_writable(&mut self) -> io::Result<()> {
-        *self = Backing::Shared;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            *self = Backing::Shared;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            *self = Backing::Shared(None);
+        }
         Ok(())
     }
 }
@@ -130,7 +143,10 @@ pub(crate) unsafe fn map_file(
         Access::Write => (
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_SHARED,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             Backing::Shared,
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            Backing::Shared(Some(file.try_clone()?)),
         ),
         Access::Copy => (
             libc::PROT_READ | libc::PROT_WRITE,
@@ -306,14 +322,21 @@ pub(crate) unsafe fn flush(
     addr: *mut u8,
     count: usize,
     backing: &Backing,
-    mode: FlushMode,
+    mode: FlushLevel,
 ) -> io::Result<()> {
     match backing {
         Backing::Private => Ok(()),
         #[cfg(any(target_os = "linux", target_os = "android"))]
         Backing::Huge(_) => Ok(()),
         // SAFETY: the caller's contract, for a shared writable mapping.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         Backing::Shared => unsafe { msync(addr, count, mode) },
+        // SAFETY: as above.
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        Backing::Shared(Some(file)) => unsafe { flush_shared(addr, count, file, mode) },
+        // SAFETY: as above.
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        Backing::Shared(None) => unsafe { msync(addr, count, mode) },
     }
 }
 
@@ -322,17 +345,18 @@ pub(crate) unsafe fn flush(
 /// # Safety
 ///
 /// As for [`flush`], and the mapping is a shared one.
-unsafe fn msync(addr: *mut u8, count: usize, mode: FlushMode) -> io::Result<()> {
+unsafe fn msync(addr: *mut u8, count: usize, mode: FlushLevel) -> io::Result<()> {
     let flags = match mode {
-        FlushMode::Sync => libc::MS_SYNC,
-        FlushMode::Async => libc::MS_ASYNC,
+        FlushLevel::Written | FlushLevel::Durable => libc::MS_SYNC,
+        FlushLevel::Start => libc::MS_ASYNC,
     };
     // SAFETY: the caller guarantees `addr` is page aligned (POSIX: EINVAL
     // otherwise) and the range is inside a live MAP_SHARED mapping. `msync`
     // only schedules or performs write-back of the pages; it does not read
     // or write the memory from Rust's point of view. MS_SYNC blocks until
-    // the write completes (Linux implements it with vfs_fsync_range, so the
-    // data is durable on return); MS_ASYNC only schedules it.
+    // the write completes. Linux implements it with vfs_fsync_range, so the
+    // data is durable on return; others may leave it in the drive's cache.
+    // MS_ASYNC only schedules it.
     let rc = unsafe { libc::msync(addr.cast::<libc::c_void>(), count, flags) };
     if rc == 0 {
         Ok(())
@@ -341,19 +365,23 @@ unsafe fn msync(addr: *mut u8, count: usize, mode: FlushMode) -> io::Result<()> 
     }
 }
 
-/// [`flush`] for a [`GrowMmap`](crate::GrowMmap).
+/// [`flush`] for a shared writable mapping of `file`.
 ///
 /// # Safety
 ///
-/// As for [`flush`], and the mapping is a shared writable one of `file`.
+/// As for [`flush`].
 pub(crate) unsafe fn flush_shared(
     addr: *mut u8,
     count: usize,
-    _file: &File,
-    mode: FlushMode,
+    file: &File,
+    mode: FlushLevel,
 ) -> io::Result<()> {
     // SAFETY: the caller's contract.
-    unsafe { msync(addr, count, mode) }
+    unsafe { msync(addr, count, mode) }?;
+    if cfg!(not(any(target_os = "linux", target_os = "android"))) && mode == FlushLevel::Durable {
+        sync(file)?;
+    }
+    Ok(())
 }
 
 /// Length of `file` in bytes.
@@ -440,19 +468,30 @@ impl GrowView {
     }
 }
 
-/// `fsync(2)`.
+/// Wait until the drive has the data of `file` safely.
 ///
-/// On macOS `msync(MS_SYNC)` returns 0 even if the pages could not be
-/// written because the volume is full; `fsync` on the file reports it.
-/// This is the plain `fsync`, there as strong as `msync`: `File::sync_data`
-/// and `File::sync_all` issue `F_FULLFSYNC` there, which also empties
-/// the drive's write cache and is much slower.
-pub(crate) fn fsync(file: &File) -> io::Result<()> {
+/// `File::sync_data` does that, on Apple systems with `F_FULLFSYNC`. Some
+/// file systems there (network shares, for example) do not know that call;
+/// `fsync` is then the most there is.
+pub(crate) fn sync(file: &File) -> io::Result<()> {
+    let result = file.sync_data();
+    #[cfg(target_vendor = "apple")]
+    if let Err(error) = &result {
+        if let Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOTTY) =
+            error.raw_os_error()
+        {
+            return fsync(file);
+        }
+    }
+    result
+}
+
+#[cfg(target_vendor = "apple")]
+fn fsync(file: &File) -> io::Result<()> {
     loop {
         // SAFETY: `fsync` takes a file descriptor and touches no caller
         // memory. `file` owns the descriptor and is borrowed for the
         // call.
-        // Reference: `man 2 fsync` (macOS).
         if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
             return Ok(());
         }

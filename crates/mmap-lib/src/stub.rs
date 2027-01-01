@@ -10,7 +10,7 @@ use std::io;
 use std::ptr::NonNull;
 
 use super::range::Layout;
-use super::{Access, FlushMode, MapFlags, Protection};
+use super::{Access, FlushLevel, MapFlags, Protection};
 
 /// No mapping can exist on this target, so there is nothing to back.
 #[derive(Debug)]
@@ -79,13 +79,13 @@ pub(crate) unsafe fn flush(
     _addr: *mut u8,
     _count: usize,
     _backing: &Backing,
-    _mode: FlushMode,
+    _mode: FlushLevel,
 ) -> io::Result<()> {
     Err(unsupported())
 }
 
 /// Always fails with `Unsupported`.
-pub(crate) fn fsync(_file: &File) -> io::Result<()> {
+pub(crate) fn sync(_file: &File) -> io::Result<()> {
     Err(unsupported())
 }
 
@@ -146,7 +146,7 @@ pub(crate) unsafe fn flush_shared(
     _addr: *mut u8,
     _count: usize,
     _file: &File,
-    _mode: FlushMode,
+    _mode: FlushLevel,
 ) -> io::Result<()> {
     Err(unsupported())
 }
