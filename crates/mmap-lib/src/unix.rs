@@ -608,6 +608,35 @@ pub(crate) unsafe fn exclude(base: *mut u8, os_len: usize, from: Exclude) -> io:
     }
 }
 
+/// Allow transparent huge pages for a whole mapping.
+///
+/// # Safety
+///
+/// `base` / `os_len` must describe exactly one live mapping created by this
+/// module.
+pub(crate) unsafe fn prefer_huge_pages(base: *mut u8, os_len: usize) -> io::Result<()> {
+    #[cfg(all(any(target_os = "linux", target_os = "android"), not(miri)))]
+    {
+        // SAFETY: a whole live mapping (caller contract). The hint changes
+        // which pages back it and never its bytes.
+        let rc = unsafe { libc::madvise(base.cast(), os_len, libc::MADV_HUGEPAGE) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        // The address and length are valid, so EINVAL means that the kernel
+        // does not know the hint.
+        if error.raw_os_error() != Some(libc::EINVAL) {
+            return Err(error);
+        }
+    }
+    let _ = (base, os_len);
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "this system has no hint for huge pages",
+    ))
+}
+
 /// Lock (`lock == true`) or unlock `count` bytes at `addr` in RAM.
 ///
 /// # Safety

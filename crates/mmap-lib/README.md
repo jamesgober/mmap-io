@@ -85,7 +85,8 @@ is more than you need, `flush_with` takes a level:
 ## Memory for buffers
 
 `MmapMut::map_anon` gives zeroed memory that starts at a page boundary, as
-direct I/O needs it. Three calls protect it further:
+direct I/O needs it. On Linux, `prefer_huge_pages` lets large buffers use 2 MiB
+pages without any setup. Three calls protect the memory further:
 
 - `exclude_from_fork`: a child process does not get it. A device that writes
   into a buffer during a `fork` could otherwise write into the wrong process.

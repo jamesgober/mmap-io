@@ -689,6 +689,18 @@ pub(crate) unsafe fn exclude(_base: *mut u8, _os_len: usize, from: Exclude) -> i
     }
 }
 
+/// Windows has no such hint.
+///
+/// # Safety
+///
+/// Trivially safe; `unsafe` only to match the other backends.
+pub(crate) unsafe fn prefer_huge_pages(_base: *mut u8, _os_len: usize) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Windows has no hint for huge pages",
+    ))
+}
+
 /// Lock (`lock == true`) or unlock `count` bytes at `addr` in the
 /// working set (`VirtualLock` / `VirtualUnlock`). Unlocking pages that
 /// are not locked succeeds, as `munlock` does: `VirtualUnlock` refuses
