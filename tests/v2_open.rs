@@ -8,7 +8,7 @@ use std::io::{ErrorKind as Io, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mmap_io::{ErrorKind, Mmap};
+use mmap_io::{ErrorKind, MemoryMappedFile, Mmap};
 
 fn byte(i: usize) -> u8 {
     (i % 251) as u8
@@ -59,6 +59,26 @@ fn a_map_of_an_open_file() {
     append.write_all(&bytes(100, 50)).expect("append");
     assert_eq!(map.refresh().expect("refresh"), 150);
     assert!(right(&map));
+}
+
+#[test]
+fn the_default_is_a_map_of_no_file() {
+    let map = Mmap::default();
+    assert_eq!((&map[..], map.len(), map.path()), (&[][..], 0, None));
+    assert_eq!(map.refresh().expect("refresh"), 0);
+    map.read_from_file(0, &mut []).expect("nothing");
+    assert!(map.read_from_file(0, &mut [0]).is_err());
+    assert_eq!(map.owned::<u8>(..).expect("owned").len(), 0);
+    map.tuning().populate(..).expect("nothing");
+
+    // It can hold the place of a map and let go of the file.
+    let dir = dir();
+    let (path, _) = file(&dir, 10);
+    let mut map = mmap_io::open(&path).expect("open");
+    assert!(MemoryMappedFile::open_rw(&path).is_err());
+    assert_eq!(std::mem::take(&mut map).len(), 10);
+    drop(MemoryMappedFile::open_rw(&path).expect("the file is free"));
+    assert!(map.is_empty());
 }
 
 #[test]
@@ -234,7 +254,7 @@ fn readers_go_on_while_the_map_grows() {
 fn a_writable_map_of_the_same_file_is_refused() {
     let dir = dir();
     let (path, _) = file(&dir, 100);
-    let write = |path: &Path| mmap_io::MemoryMappedFile::open_rw(path);
+    let write = |path: &Path| MemoryMappedFile::open_rw(path);
     let map = mmap_io::open(&path).expect("open");
     let second = mmap_io::open(&path).expect("more readers are fine");
     assert!(write(&path).is_err());
