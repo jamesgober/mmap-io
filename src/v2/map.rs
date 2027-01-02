@@ -94,7 +94,7 @@ pub struct Mmap {
 /// What all clones have in common. Fields are dropped in this order: the
 /// memory, the file, and the claim last, so that nobody gets a writable map
 /// while this one still exists.
-struct Shared {
+pub(super) struct Shared {
     /// The newest last. Older ones stay for the slices that point into them.
     views: Mutex<Vec<View>>,
     file: File,
@@ -284,6 +284,10 @@ impl Mmap {
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
         self.shared.path.as_deref()
+    }
+
+    pub(super) fn shared(&self) -> &Arc<Shared> {
+        &self.shared
     }
 
     #[inline]

@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// What went wrong, for code that decides what to do next.
@@ -18,6 +19,11 @@ pub enum ErrorKind {
     Truncated,
     /// The size does not fit in the address space of this process.
     InvalidSize,
+    /// The range is not inside the map. [`Error::range`] has it.
+    OutOfBounds,
+    /// A value of this type cannot start at this offset, or the range does
+    /// not hold a whole number of them.
+    Misaligned,
 }
 
 /// The error of every 2.0 function.
@@ -41,6 +47,7 @@ struct Inner {
     kind: ErrorKind,
     op: &'static str,
     path: Option<PathBuf>,
+    range: Option<Range<u64>>,
     /// What to say when there is no `io`.
     message: String,
     io: Option<io::Error>,
@@ -59,6 +66,7 @@ impl Error {
             kind,
             op,
             path: path.map(Path::to_path_buf),
+            range: None,
             message: String::new(),
             io: Some(io),
         }))
@@ -74,9 +82,15 @@ impl Error {
             kind,
             op,
             path: path.map(Path::to_path_buf),
+            range: None,
             message,
             io: None,
         }))
+    }
+
+    pub(super) fn with_range(mut self, range: Range<u64>) -> Self {
+        self.0.range = Some(range);
+        self
     }
 
     /// What went wrong.
@@ -89,7 +103,8 @@ impl Error {
         self.0.kind
     }
 
-    /// The operation that failed: `"open"`, `"map"` or `"refresh"`.
+    /// The operation that failed: `"open"`, `"map"`, `"refresh"` or
+    /// `"read"`.
     ///
     /// # Example
     ///
@@ -97,6 +112,23 @@ impl Error {
     #[must_use]
     pub fn op(&self) -> Option<&'static str> {
         Some(self.0.op)
+    }
+
+    /// The bytes that were asked for, if it was about a range.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # let file = tempfile::tempfile()?;
+    /// # file.set_len(6)?;
+    /// # let map = mmap_io::Mmap::from_file(&file)?;
+    /// let error = map.get::<u32>(4).unwrap_err();
+    /// assert_eq!(error.range(), Some(4..8));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn range(&self) -> Option<Range<u64>> {
+        self.0.range.clone()
     }
 
     /// The answer of the system, if the error came from there.
@@ -113,6 +145,9 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "cannot {} ", self.0.op)?;
+        if let Some(Range { start, end }) = &self.0.range {
+            write!(f, "bytes {start}..{end} of ")?;
+        }
         match &self.0.path {
             Some(path) => write!(f, "{}", path.display())?,
             None => f.write_str("the file")?,
@@ -145,7 +180,9 @@ impl From<Error> for io::Error {
         let kind = match (error.io(), error.kind()) {
             (Some(io), _) => io.kind(),
             (None, ErrorKind::Truncated) => io::ErrorKind::UnexpectedEof,
-            (None, ErrorKind::InvalidSize) => io::ErrorKind::InvalidInput,
+            (None, ErrorKind::InvalidSize | ErrorKind::OutOfBounds | ErrorKind::Misaligned) => {
+                io::ErrorKind::InvalidInput
+            }
             (None, _) => io::ErrorKind::Other,
         };
         io::Error::new(kind, error)

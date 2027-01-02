@@ -108,7 +108,7 @@ pub use manager::{
     copy_mmap, create_mmap, delete_mmap, flush, load_mmap, update_region, write_mmap,
 };
 pub use mmap::{MappedSlice, MappedSliceMut, MemoryMappedFile, MmapMode, TouchHint};
-pub use v2::{open, Error, ErrorKind, Mmap};
+pub use v2::{open, Error, ErrorKind, Mmap, Owned, Plain};
 
 #[cfg(feature = "advise")]
 pub use advise::MmapAdvice;

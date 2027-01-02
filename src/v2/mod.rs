@@ -3,6 +3,8 @@
 
 mod error;
 mod map;
+mod typed;
 
 pub use error::{Error, ErrorKind};
 pub use map::{open, Mmap};
+pub use typed::{Owned, Plain};
