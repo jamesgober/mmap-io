@@ -234,6 +234,52 @@ impl Mmap {
         Ok(newest.len() as u64)
     }
 
+    /// Fill `buf` with the bytes at `offset`, read from the file instead of
+    /// the map.
+    ///
+    /// Use it where a broken disk or a shortened file must not stop the
+    /// program: touching such bytes in the map kills the process on Unix and
+    /// raises an exception on Windows, while this returns an error. It costs
+    /// a system call and a copy each time.
+    ///
+    /// # Errors
+    ///
+    /// `buf` may have been filled in part, except after the first:
+    ///
+    /// - [`ErrorKind::OutOfBounds`]: the range is not inside the map.
+    /// - [`ErrorKind::Truncated`]: the file has been shortened and ends before
+    ///   the range does.
+    /// - [`ErrorKind::Io`]: the system cannot read it, for example because of
+    ///   a bad sector.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # let dir = tempfile::tempdir()?;
+    /// # let path = dir.path().join("f");
+    /// std::fs::write(&path, "checksum: 1234")?;
+    /// let map = mmap_io::open(&path)?;
+    /// let mut sum = [0; 4];
+    /// map.read_from_file(10, &mut sum)?;
+    /// assert_eq!(&sum, b"1234");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn read_from_file(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        let (len, size) = (self.len(), buf.len() as u64);
+        if offset > len || size > len - offset {
+            return Err(self.out_of_bounds(offset..offset.saturating_add(size), len));
+        }
+        crate::mmap::read_exact_at(&self.shared.file, buf, offset).map_err(|e| {
+            let error = if e.kind() == io::ErrorKind::UnexpectedEof {
+                let message = "the file has been shortened and ends before that".into();
+                Error::new(ErrorKind::Truncated, "read", self.path(), message)
+            } else {
+                Error::io_in("read", self.path(), e)
+            };
+            error.with_range(offset..offset + size)
+        })
+    }
+
     /// How many bytes the map shows: the length of the file when it was
     /// opened or last [refreshed](Self::refresh).
     ///
