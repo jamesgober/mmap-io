@@ -267,7 +267,7 @@ impl Mmap {
     pub fn read_from_file(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
         let (len, size) = (self.len(), buf.len() as u64);
         if offset > len || size > len - offset {
-            return Err(self.out_of_bounds(offset..offset.saturating_add(size), len));
+            return Err(self.out_of_bounds("read", offset..offset.saturating_add(size), len));
         }
         crate::mmap::read_exact_at(&self.shared.file, buf, offset).map_err(|e| {
             let error = if e.kind() == io::ErrorKind::UnexpectedEof {

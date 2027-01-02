@@ -3,8 +3,10 @@
 
 mod error;
 mod map;
+mod tuning;
 mod typed;
 
 pub use error::{Error, ErrorKind};
 pub use map::{open, Mmap};
+pub use tuning::{Advice, Tuning};
 pub use typed::{Owned, Plain};

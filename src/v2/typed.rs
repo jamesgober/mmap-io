@@ -120,7 +120,7 @@ impl Mmap {
         let found = start.and_then(|start| bytes.get(start..start.checked_add(size)?));
         let Some(found) = found else {
             let range = offset..offset.saturating_add(size as u64);
-            return Err(self.out_of_bounds(range, bytes.len() as u64));
+            return Err(self.out_of_bounds("read", range, bytes.len() as u64));
         };
         let value = found.as_ptr().cast::<T>();
         if !aligned(value) {
@@ -153,17 +153,7 @@ impl Mmap {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn get_slice<T: Plain>(&self, range: impl RangeBounds<u64>) -> Result<&[T], Error> {
-        let bytes: &[u8] = self;
-        let range = whole_range(&range, bytes.len() as u64);
-        let inside = || {
-            let start = usize::try_from(range.start).ok()?;
-            bytes.get(start..usize::try_from(range.end).ok()?)
-        };
-        // `u64::MAX` as an inclusive end stands for one byte more than
-        // there can be, and no file is that long either.
-        let Some(found) = inside() else {
-            return Err(self.out_of_bounds(range, bytes.len() as u64));
-        };
+        let (range, found) = self.part("read", range)?;
         if found.is_empty() {
             return Ok(&[]);
         }
@@ -197,10 +187,31 @@ impl Mmap {
         })
     }
 
+    /// The bytes in `range`, and `range` with both ends. `op` is for the
+    /// error.
+    pub(super) fn part(
+        &self,
+        op: &'static str,
+        range: impl RangeBounds<u64>,
+    ) -> Result<(Range<u64>, &[u8]), Error> {
+        let bytes: &[u8] = self;
+        let range = whole_range(&range, bytes.len() as u64);
+        let inside = || {
+            let start = usize::try_from(range.start).ok()?;
+            bytes.get(start..usize::try_from(range.end).ok()?)
+        };
+        // `u64::MAX` as an inclusive end stands for one byte more than
+        // there can be, and no file is that long either.
+        match inside() {
+            Some(found) => Ok((range, found)),
+            None => Err(self.out_of_bounds(op, range, bytes.len() as u64)),
+        }
+    }
+
     #[cold]
-    pub(super) fn out_of_bounds(&self, range: Range<u64>, len: u64) -> Error {
+    pub(super) fn out_of_bounds(&self, op: &'static str, range: Range<u64>, len: u64) -> Error {
         let message = format!("they are not inside the {len} bytes of the map");
-        Error::new(ErrorKind::OutOfBounds, "read", self.path(), message).with_range(range)
+        Error::new(ErrorKind::OutOfBounds, op, self.path(), message).with_range(range)
     }
 
     #[cold]
