@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use mmap_lib::{GrowMmap, MmapOptions};
 
+use super::lock::Locks;
 use super::{Error, ErrorKind};
 use crate::registry::{Access, Acquired, Claim};
 
@@ -97,6 +98,8 @@ pub struct Mmap {
 pub(super) struct Shared {
     /// The newest last. Older ones stay for the slices that point into them.
     views: Mutex<Vec<View>>,
+    /// Which of their pages are locked in memory.
+    locks: Locks,
     file: File,
     path: Option<PathBuf>,
     _claim: Claim,
@@ -188,6 +191,7 @@ impl Mmap {
             len: AtomicUsize::new(len),
             shared: Arc::new(Shared {
                 views: Mutex::new(vec![View::Fixed(map)]),
+                locks: Locks::default(),
                 file,
                 path: path.map(Path::to_path_buf),
                 _claim: claim,
@@ -267,7 +271,7 @@ impl Mmap {
     pub fn read_from_file(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
         let (len, size) = (self.len(), buf.len() as u64);
         if offset > len || size > len - offset {
-            return Err(self.out_of_bounds(offset..offset.saturating_add(size), len));
+            return Err(self.out_of_bounds("read", offset..offset.saturating_add(size), len));
         }
         crate::mmap::read_exact_at(&self.shared.file, buf, offset).map_err(|e| {
             let error = if e.kind() == io::ErrorKind::UnexpectedEof {
@@ -330,6 +334,10 @@ impl Mmap {
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
         self.shared.path.as_deref()
+    }
+
+    pub(super) fn locks(&self) -> &Locks {
+        &self.shared.locks
     }
 
     pub(super) fn shared(&self) -> &Arc<Shared> {

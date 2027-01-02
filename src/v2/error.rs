@@ -103,8 +103,8 @@ impl Error {
         self.0.kind
     }
 
-    /// The operation that failed: `"open"`, `"map"`, `"refresh"` or
-    /// `"read"`.
+    /// The operation that failed: `"open"`, `"map"`, `"refresh"`,
+    /// `"read"`, `"advise"`, `"populate"` or `"lock"`.
     ///
     /// # Example
     ///
