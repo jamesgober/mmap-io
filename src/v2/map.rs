@@ -208,6 +208,10 @@ impl Mmap {
     /// on its size, except when it has outgrown the room set aside for it.
     /// That is at least twice its length, so it happens rarely.
     ///
+    /// It can move the map, so the address of `map[..]` before and after may
+    /// differ. To find where in the file a slice is, compare it with another
+    /// slice you hold, and do not take `map[..]` again for that.
+    ///
     /// Windows before version 1803 cannot extend a map. There, each call that
     /// finds new bytes maps the file again and keeps the old map until this
     /// one and all its clones are dropped.
