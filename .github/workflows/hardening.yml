@@ -310,6 +310,11 @@ jobs:
   # tests: out-of-bounds and use-after-free on the heap, stack and
   # globals, and leaks. ASan does not check accesses inside mapped file
   # pages; the crate's own range checks and their tests cover those.
+  #
+  # ASan replaces `mlock` with a function that does nothing and reports
+  # success (`MlockIsUnsupported` in compiler-rt), so no page is ever
+  # locked here. The tests that ask the system which pages are locked
+  # are left out of this job; the other Linux and Windows jobs run them.
   asan:
     name: AddressSanitizer
     runs-on: ubuntu-latest
@@ -329,7 +334,7 @@ jobs:
       - name: Unit and integration tests under ASan
         run: >-
           cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --all-features
-          --lib --tests
+          --lib --tests -- --skip pages_are_locked
 
   # Long-running tests, ignored in normal runs. Weekly and on demand.
   soak:
