@@ -15,11 +15,11 @@ use crate::utils::page_size;
 /// programs that is enough.
 #[derive(Debug, Clone, Copy)]
 pub struct Tuning<'a> {
-    map: &'a Mmap,
+    pub(super) map: &'a Mmap,
 }
 
 impl Mmap {
-    /// Hints and preloading, see [`Tuning`].
+    /// Hints, preloading and locking in memory, see [`Tuning`].
     ///
     /// # Example
     ///

@@ -104,7 +104,7 @@ impl Error {
     }
 
     /// The operation that failed: `"open"`, `"map"`, `"refresh"`,
-    /// `"read"`, `"advise"` or `"populate"`.
+    /// `"read"`, `"advise"`, `"populate"` or `"lock"`.
     ///
     /// # Example
     ///
