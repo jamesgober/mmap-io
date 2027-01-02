@@ -69,6 +69,10 @@ fn the_default_is_a_map_of_no_file() {
     map.read_from_file(0, &mut []).expect("nothing");
     assert!(map.read_from_file(0, &mut [0]).is_err());
     assert_eq!(map.owned::<u8>(..).expect("owned").len(), 0);
+    // Nothing to read, so the alignment of the type does not matter.
+    assert_eq!(map.get_slice::<u128>(..).expect("slice"), &[] as &[u128]);
+    assert_eq!(map.owned::<u128>(..).expect("owned").len(), 0);
+    drop(map.tuning().lock(..).expect("nothing"));
     map.tuning().populate(..).expect("nothing");
 
     // It can hold the place of a map and let go of the file.
