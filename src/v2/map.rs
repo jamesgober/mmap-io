@@ -100,9 +100,10 @@ pub(super) struct Shared {
     views: Mutex<Vec<View>>,
     /// Which of their pages are locked in memory.
     locks: Locks,
-    file: File,
+    /// `None` in a map of no file, which has no view.
+    file: Option<File>,
     path: Option<PathBuf>,
-    _claim: Claim,
+    _claim: Option<Claim>,
 }
 
 enum View {
@@ -192,9 +193,9 @@ impl Mmap {
             shared: Arc::new(Shared {
                 views: Mutex::new(vec![View::Fixed(map)]),
                 locks: Locks::default(),
-                file,
+                file: Some(file),
                 path: path.map(Path::to_path_buf),
-                _claim: claim,
+                _claim: Some(claim),
             }),
         })
     }
@@ -206,6 +207,10 @@ impl Mmap {
     /// disturbed. Once a file has been seen growing, the cost does not depend
     /// on its size, except when it has outgrown the room set aside for it.
     /// That is at least twice its length, so it happens rarely.
+    ///
+    /// It can move the map, so the address of `map[..]` before and after may
+    /// differ. To find where in the file a slice is, compare it with another
+    /// slice you hold, and do not take `map[..]` again for that.
     ///
     /// Windows before version 1803 cannot extend a map. There, each call that
     /// finds new bytes maps the file again and keeps the old map until this
@@ -273,7 +278,10 @@ impl Mmap {
         if offset > len || size > len - offset {
             return Err(self.out_of_bounds("read", offset..offset.saturating_add(size), len));
         }
-        crate::mmap::read_exact_at(&self.shared.file, buf, offset).map_err(|e| {
+        let Some(file) = &self.shared.file else {
+            return Ok(()); // a map of no file: `buf` is empty
+        };
+        crate::mmap::read_exact_at(file, buf, offset).map_err(|e| {
             let error = if e.kind() == io::ErrorKind::UnexpectedEof {
                 let message = "the file has been shortened and ends before that".into();
                 Error::new(ErrorKind::Truncated, "read", self.path(), message)
@@ -374,15 +382,15 @@ impl Shared {
                 }
                 Err(e) => return Err(fail(e)),
             },
-            _ => false,
+            _ => self.file.is_none(),
         };
-        if !fits {
-            let len = self.file.metadata().map_err(fail)?.len();
+        if let (false, Some(file)) = (fits, &self.file) {
+            let len = file.metadata().map_err(fail)?.len();
             if len < shown as u64 {
                 return Err(self.truncated(shown));
             }
             if len > shown as u64 {
-                let view = self.map_again(len).map_err(fail)?;
+                let view = map_again(file, len).map_err(fail)?;
                 // Shortened since we asked for its length.
                 if view.bytes().len() < shown {
                     return Err(self.truncated(shown));
@@ -393,25 +401,6 @@ impl Shared {
         Ok(views.last().map_or(&[], View::bytes))
     }
 
-    /// A new view of the file, which has `len` bytes, with room behind it if
-    /// the system allows that.
-    fn map_again(&self, len: u64) -> io::Result<View> {
-        // SAFETY: as in `Mmap::new`: the claim is still held.
-        let growing = |room| unsafe { GrowMmap::map(&self.file, room) };
-        let (len, room) = (usize::try_from(len).ok(), room_for(len));
-        if let Some(map) = room.and_then(|room| growing(room).ok()) {
-            return Ok(View::Growing(map));
-        }
-        // Too little address space for so much room, or a Windows that cannot
-        // extend a view.
-        if let Some(map) = len.and_then(|len| growing(len).ok()) {
-            return Ok(View::Growing(map));
-        }
-        // SAFETY: as above.
-        let map = unsafe { MmapOptions::new().map(&self.file) }?;
-        Ok(View::Fixed(map))
-    }
-
     fn truncated(&self, shown: usize) -> Error {
         Error::new(
             ErrorKind::Truncated,
@@ -420,6 +409,25 @@ impl Shared {
             format!("the file is shorter than the {shown} bytes of the map"),
         )
     }
+}
+
+/// A new view of a file that has `len` bytes, with room behind it if the
+/// system allows that.
+fn map_again(file: &File, len: u64) -> io::Result<View> {
+    // SAFETY: as in `Mmap::new`: the caller holds a claim on the file.
+    let growing = |room| unsafe { GrowMmap::map(file, room) };
+    let (len, room) = (usize::try_from(len).ok(), room_for(len));
+    if let Some(map) = room.and_then(|room| growing(room).ok()) {
+        return Ok(View::Growing(map));
+    }
+    // Too little address space for so much room, or a Windows that cannot
+    // extend a view.
+    if let Some(map) = len.and_then(|len| growing(len).ok()) {
+        return Ok(View::Growing(map));
+    }
+    // SAFETY: as above.
+    let map = unsafe { MmapOptions::new().map(file) }?;
+    Ok(View::Fixed(map))
 }
 
 /// How much address space to set aside for a file of `len` bytes that grows.
@@ -434,6 +442,39 @@ fn room_for(len: u64) -> Option<usize> {
         len.checked_mul(2)?
     };
     usize::try_from(room).ok()
+}
+
+/// An empty map of no file. It holds the place of a map: to have one before
+/// there is a file, or to let go of a file with [`std::mem::take`]. It stays
+/// empty; [`Mmap::refresh`] changes nothing.
+///
+/// # Example
+///
+/// ```
+/// use mmap_io::Mmap;
+///
+/// # let dir = tempfile::tempdir()?;
+/// # let path = dir.path().join("f");
+/// # std::fs::write(&path, "abc")?;
+/// let mut map = mmap_io::open(&path)?;
+/// drop(std::mem::take(&mut map)); // the file is free
+/// assert!(map.is_empty());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+impl Default for Mmap {
+    fn default() -> Self {
+        Self {
+            base: AtomicPtr::new(std::ptr::NonNull::dangling().as_ptr()),
+            len: AtomicUsize::new(0),
+            shared: Arc::new(Shared {
+                views: Mutex::new(vec![]),
+                locks: Locks::default(),
+                file: None,
+                path: None,
+                _claim: None,
+            }),
+        }
+    }
 }
 
 impl Clone for Mmap {
