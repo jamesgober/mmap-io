@@ -120,7 +120,7 @@ impl Mmap {
         let found = start.and_then(|start| bytes.get(start..start.checked_add(size)?));
         let Some(found) = found else {
             let range = offset..offset.saturating_add(size as u64);
-            return Err(self.out_of_bounds(range, bytes.len()));
+            return Err(self.out_of_bounds(range, bytes.len() as u64));
         };
         let value = found.as_ptr().cast::<T>();
         if !aligned(value) {
@@ -162,7 +162,7 @@ impl Mmap {
         // `u64::MAX` as an inclusive end stands for one byte more than
         // there can be, and no file is that long either.
         let Some(found) = inside() else {
-            return Err(self.out_of_bounds(range, bytes.len()));
+            return Err(self.out_of_bounds(range, bytes.len() as u64));
         };
         if found.is_empty() {
             return Ok(&[]);
@@ -198,7 +198,7 @@ impl Mmap {
     }
 
     #[cold]
-    fn out_of_bounds(&self, range: Range<u64>, len: usize) -> Error {
+    pub(super) fn out_of_bounds(&self, range: Range<u64>, len: u64) -> Error {
         let message = format!("they are not inside the {len} bytes of the map");
         Error::new(ErrorKind::OutOfBounds, "read", self.path(), message).with_range(range)
     }
